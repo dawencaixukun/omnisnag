@@ -17,6 +17,9 @@
       </div>
     </div>
     <div class="header-actions">
+      <button id="btnCompact" class="icon-btn" title="切换紧凑模式（只留嗅探列表）" style="display: none;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h13"/></svg>
+      </button>
       <button id="btnRefreshTab" class="icon-btn" title="刷新页面检测">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
       </button>
@@ -48,27 +51,27 @@
   <main class="main-content">
     <!-- PANEL 1: MEDIA SNIFFER -->
     <section id="panel-media" class="tab-panel active">
-      <div class="toolbar">
-        <div class="toolbar-info">
-          <span class="info-label">嗅探列表:</span>
-          <span id="mediaTotalSummary">共 0 个流媒体资源</span>
-        </div>
+      <div class="toolbar toolbar-media">
         <div class="toolbar-buttons">
-          <label class="toolbar-checkbox" title="自动将同一视频的 TS 切片聚拢折叠在所属 M3U8 下方，防止列表被散落切片刷屏">
-            <input type="checkbox" id="chkFoldTs" checked> 自动收拢TS分片
+          <label class="switch switch-sm" title="自动将同一视频的 TS 切片聚拢折叠在所属 M3U8 下方，防止列表被散落切片刷屏">
+            <input type="checkbox" id="chkFoldTs" checked>
+            <span class="switch-slider"></span>
           </label>
-          <button id="btnClearMedia" class="btn btn-sm btn-outline">清空列表</button>
-          <button id="btnCopyAllMediaUrls" class="btn btn-sm btn-primary">复制全部直链</button>
+          <span class="toolbar-mini-label">自动收拢切片</span>
+          <button id="btnClearMedia" class="btn btn-sm btn-outline">清空</button>
+          <button id="btnCopyAllMediaUrls" class="btn btn-sm btn-outline">复制全部直链</button>
         </div>
       </div>
 
-      <!-- Batch episode collector -->
+      <!-- Batch episode collector：默认收起成一行 -->
       <div class="batch-collect-card">
-        <div class="batch-head">
-          <button id="btnToggleBatch" class="btn btn-sm btn-outline">📺 批量采集全集（自动逐集点击）</button>
-          <span class="batch-hint">适用于 V1~V99 这类选集列表</span>
+        <div class="disclosure-head" id="batchToggleHead" data-open="0">
+          <span class="disclosure-label">批量采集全集</span>
+          <span class="disclosure-summary">自动逐集点击 / 接口模式</span>
+          <span class="chevron" id="batchChevron">›</span>
         </div>
         <div id="batchPanel" style="display: none;">
+          <button id="btnToggleBatch" class="btn btn-sm btn-outline" style="display:none;">legacy-toggle</button>
           <div class="batch-form-row">
             <label>采集模式:</label>
             <select id="batchMode" class="form-select" style="flex: 1 1 120px; min-width: 0;" title="接口模式：直接抓列表页与播放页源码解析 m3u8，无需点击或播放视频">
@@ -138,8 +141,8 @@
       <div id="mediaList" class="cards-list">
         <div class="empty-state" id="mediaEmptyState">
           <div class="empty-icon">📡</div>
-          <p class="empty-title">当前网页暂未捕获到音视频流</p>
-          <p class="empty-desc">请在宿主网页上点击播放视频或刷新页面，插件将自动捕获 m3u8、TS 切片及 MP4 资源与鉴权 Headers。</p>
+          <p class="empty-title">暂未捕获到音视频流</p>
+          <p class="empty-desc">播放视频或刷新页面即可自动捕获</p>
         </div>
       </div>
     </section>
@@ -168,117 +171,204 @@
       </div>
     </section>
 
-    <!-- PANEL 4: SETTINGS -->
+    <!-- PANEL 4: SETTINGS（三层渐进式：常用 → 高级 → 帮助；所有控件 id 与旧版一致，存储字段不变） -->
     <section id="panel-settings" class="tab-panel">
-      <div class="settings-group">
-        <h3 class="group-title">⬇️ m3u8 下载与转封装设置</h3>
-        
-        <div class="form-row">
-          <label class="form-label">切片并发拉取数: <span id="valConcurrency">6</span></label>
-          <input type="range" id="settingConcurrency" min="2" max="16" value="6" class="form-range">
-          <span class="form-hint">并发越高下载越快；请配合下方限速间隔使用，避免触发站点风控。</span>
+      <!-- 下载：默认只回答「用不用 VPS / 下多清晰 / 下多快」 -->
+      <div class="settings-group sec-download">
+        <h3 class="group-title">下载</h3>
+
+        <div class="form-row row-inline">
+          <label class="row-label" for="vpsEnabled">
+            <span class="row-name">VPS 远程下载</span>
+            <span class="row-desc">关闭后改用浏览器内下载</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="vpsEnabled" checked>
+            <span class="switch-slider"></span>
+          </label>
         </div>
 
-        <div class="form-row">
-          <label class="form-label">切片失败重试次数: <span id="valRetries">3</span></label>
-          <input type="range" id="settingRetries" min="1" max="5" value="3" class="form-range">
+        <div class="form-row row-inline">
+          <label class="row-label" for="settingPreferredQuality">
+            <span class="row-name">优先清晰度</span>
+            <span class="row-desc">仅多码率视频有效；缺档自动降级</span>
+          </label>
+          <select id="settingPreferredQuality" class="form-input ctl-fixed">
+            <option value="highest">最高可用</option>
+            <option value="2160">最高 2160p（4K）</option>
+            <option value="1080">最高 1080p</option>
+            <option value="720">最高 720p</option>
+            <option value="480">最高 480p</option>
+            <option value="lowest">最低（省流量）</option>
+          </select>
         </div>
 
-        <div class="form-row">
-          <label class="form-label">手动限速 · 请求间隔: <span id="valRateLimit">1000</span> ms</label>
-          <input type="range" id="settingRateLimit" min="0" max="5000" step="100" value="1000" class="form-range">
-          <span class="form-hint">两次网络请求的最小间隔，防止频繁请求导致 IP 被封。默认 1000ms；0 = 不限速，仍被封可调大至 2000~5000。</span>
-        </div>
-      </div>
-
-      <div class="settings-group">
-        <h3 class="group-title">🚫 嗅探黑名单</h3>
-
-        <div class="form-row">
-          <span class="form-hint">命中的域名不再嗅探媒体资源。条目匹配自身及全部子域；媒体域名或当前网页域名命中都算。仅对之后的嗅探生效，已捕获的条目不受影响。</span>
-        </div>
-
-        <div class="form-row">
-          <label class="form-label">手动添加（域名或 URL，自动提取域名）</label>
-          <div class="bl-add-row">
-            <input type="text" id="blManualInput" class="form-input" placeholder="如 ads.cdn.com">
-            <button id="blAddBtn" class="btn btn-sm btn-primary">添加</button>
+        <div class="form-row row-inline">
+          <label class="row-label">
+            <span class="row-name">下载速度</span>
+            <span class="row-desc">同时改并发、重试与同站间隔</span>
+          </label>
+          <div class="speed-seg" id="speedSeg" role="group">
+            <button type="button" class="speed-opt" data-speed="stable">稳定</button>
+            <button type="button" class="speed-opt active" data-speed="balanced">均衡</button>
+            <button type="button" class="speed-opt" data-speed="fast">极速</button>
           </div>
         </div>
 
-        <div class="form-row">
-          <label class="form-label">批量导入（每行一条 URL 或域名）</label>
-          <textarea id="blImportText" class="form-textarea" rows="4" placeholder="https://ads.example.com/track.js&#10;https://cdn.noisy.io/v/seg.m3u8&#10;annoy-cdn.com"></textarea>
-          <div class="bl-actions">
-            <button id="blImportBtn" class="btn btn-sm btn-outline">导入</button>
-            <button id="blClearAllBtn" class="btn btn-sm btn-outline">清空全部</button>
+        <!-- 高级下载参数：默认收起，保留原滑块 id -->
+        <div class="disclosure-head" id="advDlToggle" data-open="0">
+          <span class="disclosure-label">高级下载参数</span>
+          <span class="disclosure-summary" id="advDlSummary">6 并发 · 3 次重试 · 1000 ms</span>
+          <span class="chevron" id="advDlChevron">›</span>
+        </div>
+        <div class="disclosure-body" id="advDlBody" style="display:none">
+          <div class="form-row">
+            <label class="form-label">同时下载分片数: <span id="valConcurrency">6</span></label>
+            <input type="range" id="settingConcurrency" min="2" max="16" value="6" class="form-range">
+            <span class="form-hint">同时下载的分片数；越大越快，也越容易被风控。</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">失败重试: <span id="valRetries">3</span> 次</label>
+            <input type="range" id="settingRetries" min="1" max="5" value="3" class="form-range">
+            <span class="form-hint">单个分片下载失败后的重试次数。</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">同站请求间隔: <span id="valRateLimit">1000</span> ms</label>
+            <input type="range" id="settingRateLimit" min="0" max="5000" step="100" value="1000" class="form-range">
+            <span class="form-hint">同一站点两次请求的间隔（不同站点并行）；0 = 不限速。</span>
           </div>
         </div>
+      </div>
 
-        <div class="form-row" style="margin-bottom: 0;">
-          <label class="form-label">已屏蔽 <span id="blCount">0</span> 个域名<span id="blMatchInfo" class="bl-match-info"></span></label>
-          <input type="text" id="blSearchInput" class="form-input" placeholder="🔍 过滤已有条目（输入即时匹配，长列表快速定位）" style="margin-bottom: 6px;">
-          <div id="blList" class="bl-list"></div>
+      <!-- 黑名单：摘要 + 管理 -->
+      <div class="settings-group sec-blacklist">
+        <div class="sec-head" id="blToggle" data-open="0">
+          <div>
+            <h3 class="group-title">嗅探黑名单</h3>
+            <p class="sec-caption">命中域名不再嗅探；子域同样生效</p>
+          </div>
+          <div class="sec-head-right">
+            <span class="count-pill" id="blCountPill"><span id="blCount">0</span> 个域名</span>
+            <button type="button" class="link-btn" id="blManageBtn">管理</button>
+            <span class="chevron" id="blChevron">›</span>
+          </div>
+        </div>
+        <div class="disclosure-body" id="blBody" style="display:none">
+          <div class="form-row">
+            <span class="form-hint">条目匹配自身及全部子域；媒体域名或当前网页域名命中都算。仅对之后的嗅探生效，已捕获的条目不受影响。</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">手动添加（域名或 URL，自动提取域名）</label>
+            <div class="bl-add-row">
+              <input type="text" id="blManualInput" class="form-input" placeholder="如 ads.cdn.com">
+              <button id="blAddBtn" class="btn btn-sm btn-primary">添加</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <label class="form-label">批量导入（每行一条 URL 或域名）</label>
+            <textarea id="blImportText" class="form-textarea" rows="4" placeholder="https://ads.example.com/track.js&#10;https://cdn.noisy.io/v/seg.m3u8&#10;annoy-cdn.com"></textarea>
+            <div class="bl-actions">
+              <button id="blImportBtn" class="btn btn-sm btn-outline">导入</button>
+              <button id="blClearAllBtn" class="btn btn-sm btn-outline">清空全部</button>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom: 0;">
+            <label class="form-label">已屏蔽域名 <span id="blMatchInfo" class="bl-match-info"></span></label>
+            <input type="text" id="blSearchInput" class="form-input" placeholder="🔍 过滤已有条目" style="margin-bottom: 6px;">
+            <div id="blList" class="bl-list"></div>
+          </div>
         </div>
       </div>
 
-      <div class="settings-group">
-        <h3 class="group-title">☁️ VPS 远程下载桥接</h3>
-
-        <div class="form-row">
-          <label class="toolbar-checkbox" style="display: flex; align-items: center; gap: 6px;">
-            <input type="checkbox" id="vpsEnabled"> 启用 VPS 远程下载（主路径）
-          </label>
-          <span class="form-hint">默认开启。开启后媒体卡片与批量采集面板的主按钮是「☁️ 推送下载」：先由服务端探测播放列表，再提交下载。浏览器内下载保留为备用路径。</span>
+      <!-- VPS 连接：状态 + 编辑 -->
+      <div class="settings-group sec-vps">
+        <div class="sec-head" id="vpsConnToggle" data-open="0">
+          <div>
+            <h3 class="group-title">VPS 连接</h3>
+            <p class="sec-caption" id="vpsConnCaption">地址、Token 与归档目录</p>
+          </div>
+          <div class="sec-head-right">
+            <span class="count-pill" id="vpsConnPill">未配置</span>
+            <button type="button" class="link-btn" id="vpsEditBtn">编辑</button>
+            <span class="chevron" id="vpsConnChevron">›</span>
+          </div>
         </div>
-
-        <div class="form-row">
-          <label class="form-label">服务器地址</label>
-          <input type="text" id="vpsBaseUrl" class="form-input" placeholder="http://192.168.1.100:8000">
-          <span class="form-hint">只填「协议 + 域名/IP + 端口」。粘贴含 <code>/api/ext/m3u8</code> 的完整地址也会自动裁剪。若管理台是 https，这里也必须是 https，否则浏览器会拦混合内容。</span>
+        <div class="disclosure-body" id="vpsConnBody" style="display:none">
+          <div class="form-row">
+            <label class="form-label">服务器地址</label>
+            <input type="text" id="vpsBaseUrl" class="form-input" placeholder="https://vps.example.com 或 http://192.168.1.100:8000">
+            <span class="form-hint">公网必须 HTTPS；内网可用 HTTP。粘贴含 /api/ext/m3u8 的地址会自动裁剪。</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">插件 Token</label>
+            <input type="password" id="vpsToken" class="form-input" placeholder="服务端 .ext_token 文件里的值" autocomplete="off">
+            <span class="form-hint">在服务端 .ext_token 查看；仅保存在本地。</span>
+          </div>
+          <div class="form-row">
+            <label class="form-label">归档目标目录（可选）</label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="vpsRemoteDir" class="form-input" placeholder="留空 = 服务端默认目录" autocomplete="off">
+              <button id="btnPickVpsDir" class="btn btn-sm btn-outline" style="flex-shrink:0;white-space:nowrap;">浏览…</button>
+            </div>
+            <div id="vpsDirPicker" style="display:none;margin-top:6px;border:1px solid var(--border);border-radius:8px;padding:8px;max-height:220px;overflow:auto;">
+              <div id="vpsDirCrumb" class="form-hint" style="margin-bottom:6px;"></div>
+              <div id="vpsDirList"></div>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom: 0;">
+            <button id="btnTestVps" class="btn btn-sm btn-outline btn-block">🔌 测试连通性</button>
+            <div id="vpsTestResult" class="test-result-msg" style="display: none; margin: 8px 0 0;"></div>
+          </div>
+          <div class="form-row">
+            <label class="form-label">请求超时: <span id="valVpsTimeout">20</span> 秒</label>
+            <input type="range" id="vpsTimeout" min="5" max="120" step="5" value="20" class="form-range">
+            <span class="form-hint">探测大播放列表可能较慢，必要时调大。</span>
+          </div>
+          <div class="form-row">
+            <label class="toolbar-checkbox" style="display: flex; align-items: center; gap: 6px;">
+              <input type="checkbox" id="vpsAutoPush"> 嗅探到 m3u8 时自动提交下载
+            </label>
+            <span class="form-hint">自动探测并提交；可能误提交广告分片。</span>
+          </div>
+          <div class="form-row" style="margin-bottom: 0;">
+            <label class="toolbar-checkbox" style="display: flex; align-items: center; gap: 6px;">
+              <input type="checkbox" id="vpsAutoPoll" checked> 打开面板时轮询下载任务
+            </label>
+            <span class="form-hint">有排队/下载中任务时才轮询，空闲自动停表。</span>
+          </div>
         </div>
-
-        <div class="form-row">
-          <label class="form-label">插件 Token</label>
-          <input type="password" id="vpsToken" class="form-input" placeholder="服务端 .ext_token 文件里的值" autocomplete="off">
-          <span class="form-hint">请求以 <code>X-Ext-Token</code> 头携带。在服务端 <code>.ext_token</code>（权限 0600）里查看；被重置后旧 Token 立即失效，需回来重新填写。</span>
-        </div>
-
-        <div class="form-row">
-          <label class="form-label">请求超时: <span id="valVpsTimeout">20</span> 秒</label>
-          <input type="range" id="vpsTimeout" min="5" max="120" step="5" value="20" class="form-range">
-          <span class="form-hint">探测大播放列表可能较慢，必要时可调大。</span>
-        </div>
-
-        <div class="form-row">
-          <label class="toolbar-checkbox" style="display: flex; align-items: center; gap: 6px;">
-            <input type="checkbox" id="vpsAutoPush"> 嗅探到 m3u8 时自动提交下载
-          </label>
-          <span class="form-hint">开启后会自动探测并取最高清晰度提交（服务端负责下载与归档）。默认关闭，避免误提交一堆广告分片。</span>
-        </div>
-
-        <div class="form-row">
-          <label class="toolbar-checkbox" style="display: flex; align-items: center; gap: 6px;">
-            <input type="checkbox" id="vpsAutoPoll" checked> 打开面板时轮询下载任务
-          </label>
-          <span class="form-hint">仅在存在「排队/下载中」任务时按 2 秒轮询，空闲时自动停表。</span>
-        </div>
-
-        <div class="form-row" style="margin-bottom: 0;">
-          <button id="btnTestVps" class="btn btn-sm btn-outline btn-block">🔌 测试连通性（校验地址与 Token）</button>
-          <div id="vpsTestResult" class="test-result-msg" style="display: none; margin: 8px 0 0;"></div>
-        </div>
-
-        <div class="form-row" style="margin-bottom: 0;">
-          <span class="form-hint" style="color: var(--warning);">
-            ⚠️ 服务端限制：不支持直播流（无 <code>#EXT-X-ENDLIST</code>）与 SAMPLE-AES；仅接受 http/https，且会拒绝解析到私网/环回/保留地址的目标（SSRF 护栏）。若你的片源是内网地址，服务端会以 400 拒绝。
-          </span>
+        <div class="sec-foot" id="vpsConnFoot">
+          <span class="foot-dot" id="vpsFootDot"></span>
+          <span id="vpsFootText">未配置</span>
+          <span class="foot-server" id="vpsFootServer"></span>
         </div>
       </div>
 
-      <div class="settings-footer">
-        <button id="btnSaveSettings" class="btn btn-primary btn-block">保存设置</button>
-        <span id="saveStatusToast" class="save-toast" style="display: none;">已成功保存配置！</span>
+      <!-- 支持范围：默认收起 -->
+      <div class="settings-group sec-scope">
+        <div class="sec-head" id="scopeToggle" data-open="0">
+          <div>
+            <h3 class="group-title">支持范围</h3>
+            <p class="sec-caption">服务端限制与已知边界</p>
+          </div>
+          <span class="chevron" id="scopeChevron">›</span>
+        </div>
+        <div class="disclosure-body" id="scopeBody" style="display:none">
+          <div class="form-row" style="margin-bottom: 0;">
+            <span class="form-hint" style="color: var(--warning);">
+              ⚠️ 服务端限制：不支持直播流（无 <code>#EXT-X-ENDLIST</code>）与 SAMPLE-AES；仅接受 http/https，且会拒绝解析到私网/环回/保留地址的目标（SSRF 护栏）。若你的片源是内网地址，服务端会以 400 拒绝。
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-footer footer-sticky">
+        <span class="footer-state" id="footerState"><span class="state-dot"></span>已保存</span>
+        <div class="footer-actions">
+          <button id="btnResetSettings" class="btn btn-sm btn-outline">恢复默认</button>
+          <button id="btnSaveSettings" class="btn btn-sm btn-primary">保存设置</button>
+        </div>
+        <span id="saveStatusToast" class="save-toast" style="display: none;">已保存</span>
       </div>
     </section>
   </main>

@@ -3,7 +3,7 @@
 > 专业级 Chrome / Edge 扩展：流媒体嗅探（m3u8 / mpd / fMP4·m4s / ts / mp4）、防盗链凭据捕获与传参下载、
 > 分片按作品归并去重、批量采集全集、VPS 远程下载桥接（主导路径）。
 
-当前版本 **1.8.0** ｜ 源码目录 `extension/` ｜ 零构建工具，可直接「加载已解压的扩展程序」
+当前版本 **1.8.1** ｜ 源码目录 `extension/` ｜ 零构建工具，可直接「加载已解压的扩展程序」
 开源仓库：<https://github.com/dawencaixukun/omnisnag>
 
 ---
@@ -12,7 +12,7 @@
 
 ### 1. 🎥 流媒体嗅探
 
-- **双重拦截**：`chrome.webRequest` 网络层监听 + 页面 MAIN 作用域 Hook（拦截 `fetch` / `XMLHttpRequest` / `HTMLMediaElement.prototype.play`）。
+- **双重拦截**：`chrome.webRequest` 网络层监听 + 页面 MAIN 作用域 Hook（拦截 `fetch` / `XMLHttpRequest` / `HTMLMediaElement.prototype.play`）；Hook 结果经 `content-scripts/detected-bridge.js` 由 MAIN world 转交后台。
 - **嗅探黑名单**：维护域名黑名单（设置面板内），命中的域名跳过嗅探。支持手动添加与从 URL 批量导入（自动提取域名、去重）；条目匹配自身及全部子域，媒体域名或来源页面域名任一命中即拦。详见下方「嗅探黑名单」一节。
 - **格式识别**：`.m3u8`(HLS)、`.mpd`(DASH)、`.ts`、`.mp4`、`.m4s`、fMP4 初始化段、`.flv`、`.webm` 及音频流。
 - **判定按 pathname 而非整串 URL**：避免查询串干扰（例如 `clip.mp4?ts=123` 曾被误判为 TS 分片）。
@@ -35,11 +35,12 @@
 ### 3. ⬇️ 两条下载出口
 
 1. **浏览器内下载（Offscreen Document）**
-   - 多切片并发拉取 + 重试，**手动限速单旋钮**（防止高频请求触发站点风控）；
+   - 多切片并发拉取 + 重试，**手动限速单旋钮**（防止高频请求触发站点风控），Master Playlist 可在设置中选择**首选清晰度**（默认最高）；
    - Web Crypto API 完成 **AES-128 切片解密**；
    - **TS → MP4**：经 `mux.js` 无损转封装；
    - **fMP4 / CMAF 分片**（`.m4s`、带时间段的 `.mp4`）按规范**直接字节拼接**（初始化段置于最前）—— 这类分片已是 MP4 盒子，硬灌进 mux.js 会产出损坏文件；
-   - 支持中途**取消**（taskId → AbortController）。
+   - 支持中途**取消**（taskId → AbortController）；切片重试耗尽时明确标记为「不完整」（文件名 `.partial.mp4` + 侧栏警告），绝不把缺片文件谎报为 100% 完成；
+   - 分片以 **Blob** 保存并**逐段读取转封装**，峰值内存从「全部分片 + 成品」降为「单个分片 + 成品」；超大文件仍建议走 VPS 路径。
 2. **⚡ 传参导出 CLI**：自动拼装带完整鉴权头的命令行，覆盖 **N_m3u8DL-RE**、**FFmpeg**、**cURL**、**Aria2** 与原始 Headers JSON。
 
 ### 4. ☁️ VPS 远程下载桥接
@@ -53,6 +54,8 @@
 | `GET /tasks` | 任务列表（进行中优先） |
 | `POST /cancel` | 取消任务 |
 | `POST /retry` | 重试（续传已下分片） |
+| `POST /delete` | 删除终态任务（回收服务端分片暂存与任务记录） |
+| `GET /dirs` | 浏览归档目录（选择 `remote_dir`） |
 
 - 单条卡片走「**探测 → master 弹清晰度选择 / media 弹信息摘要 → 提交**」；
 - 任务看板显示进度条、速度、分片数、成品大小，可取消 / 重试；
@@ -84,8 +87,8 @@
 ### 7. ☁️ VPS 远程下载（主导路径）
 
 - 媒体卡片与批量采集面板的**主按钮**是「☁️ 推送下载」：先由服务端探测播放列表（master 会弹出清晰度选择），再提交服务端下载。
-- 契约：`POST {BASE}/api/ext/m3u8/resolve|submit|cancel|retry`、`GET /tasks`，鉴权头 `X-Ext-Token`。
-- 设置里配置服务器地址与 Token；服务端未部署时按钮会明确报错，不会静默失败。
+- 契约：`POST {BASE}/api/ext/m3u8/resolve|submit|cancel|retry|delete`、`GET /tasks|dirs`，鉴权头 `X-Ext-Token`。
+- 设置里配置服务器地址与 Token；服务端未部署时按钮会明确报错，不会静默失败。**公网服务器必须使用 `https://`**（http 会明文传输 Token，保存时会被拦截）；本地/内网地址仍可用 `http://`。
 - **浏览器内下载（mux.js 转封装）保留为备用路径**，受内存与功耗限制，适合小文件。
 
 ### 8. 📺 批量采集全集
@@ -137,8 +140,7 @@
 2. 打开右上角 **开发者模式**；
 3. 点 **加载已解压的扩展程序**，选择本项目的 `extension` 文件夹。
 
-也可以直接解压 `OmniSniffer-v1.7.6.zip` 后加载。
-也可以从 [Releases](https://github.com/dawencaixukun/omnisnag/releases) 下载打包版 `OmniSnag-v1.8.0.zip`，解压后按上述步骤加载。
+也可以从 [Releases](https://github.com/dawencaixukun/omnisnag/releases) 下载打包版 `OmniSnag-v1.8.1.zip`，解压后按上述步骤加载。
 ---
 
 ## 💡 使用要点
@@ -151,22 +153,21 @@
    - `☁️ 探测并推送` — 交由 VPS 下载（需先在设置里填地址与 Token）。
 3. **看清单个条目能不能用**：先看标签——标了 ⛔ / ⚠️ 的条目**不能单独播放**，需要合并或与另一条轨配对。
 4. **VPS 设置**：填服务端地址与 `X-Ext-Token`（服务端 `.ext_token` 文件里的值），开启后任务看板才出现。
-5. **下载参数**：设置里可调并发数、重试次数与**请求间隔（手动限速）**。遇到站点风控时把间隔调大。
+5. **下载参数**：设置里可调并发数、重试次数、**请求间隔（手动限速）**与 **Master Playlist 首选清晰度**。遇到站点风控时把间隔调大。
 
 ---
 
-## 📋 权限说明（10 项）
+## 📋 权限说明（9 项）
 
 | 权限 | 用途 |
 |---|---|
 | `webRequest` | 监听媒体请求与真实请求头 |
 | `declarativeNetRequest` | 请求头注入（下载时补 Referer 等） |
 | `storage` | 设置与历史持久化 |
-| `cookies` | 读取媒体请求实际携带的 Cookie（不主动扫站内全量 Cookie） |
+| `unlimitedStorage` | 解除 storage.local 配额限制（大历史与嗅探快照） |
 | `sidePanel` | 侧边栏面板 |
 | `scripting` | 注入内容脚本（FAB 兜底注入） |
 | `activeTab` | 获取当前标签页信息 |
-| `downloads` | 保存下载文件 |
 | `tabs` | 标签页切换与标题获取 |
 | `offscreen` | 离屏文档执行下载 / 解密 / 合并 |
 
@@ -179,6 +180,8 @@
 - **单轨流需要配对**：音视频分开的 HLS 流（如 X/Twitter）单独下一条只有画面或只有声音，需合并两条轨。
 - **不主动扫站内 Cookie**：这是刻意设计，避免污染下载命令。
 - 部分使用复杂 DASH / 自定义分片命名的站点，可能需要补充专属归并规则。
+- **浏览器内下载的内存上限**：分片已改为 Blob 并逐段转封装，但成品文件本身仍在内存中；数 GB 的视频优先用 VPS 远程下载。
+- **VPS 传输安全**：公网地址强制 HTTPS；本地/内网地址允许 HTTP，但 Token 仍会以明文经过局域网。
 
 ---
 

@@ -11,18 +11,19 @@ const activeTasks = new Map();
 //
 // 关键约束：离屏文档只被允许访问 chrome.runtime，拿不到 declarativeNetRequest——
 // 所以真正装规则的动作必须交给后台 service worker 做，这里只负责转发。
-function dnrrInstall(mediaItem) {
+function dnrrInstall(mediaItem, owner) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'DNR_INSTALL', mediaItem }, (res) => {
+    // owner 隔离：每个下载任务只清自己的 DNR 规则，避免并发任务互相撤掉凭据
+    chrome.runtime.sendMessage({ type: 'DNR_INSTALL', mediaItem, owner }, (res) => {
       void chrome.runtime.lastError;
       resolve(res || { success: false });
     });
   });
 }
 
-function dnrClear() {
+function dnrClear(owner) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: 'DNR_CLEAR' }, (res) => {
+    chrome.runtime.sendMessage({ type: 'DNR_CLEAR', owner }, (res) => {
       void chrome.runtime.lastError;
       resolve(res || { success: false });
     });
@@ -30,12 +31,12 @@ function dnrClear() {
 }
 
 // 兼容旧调用名（下面的下载流程里用的是 installDnrHeaders / clearDnrHeaders）
-async function installDnrHeaders(mediaItem) {
-  return dnrrInstall(mediaItem);
+async function installDnrHeaders(mediaItem, owner) {
+  return dnrrInstall(mediaItem, owner);
 }
 
-async function clearDnrHeaders() {
-  return dnrClear();
+async function clearDnrHeaders(owner) {
+  return dnrClear(owner);
 }
 
 // Helper: Custom fetch with auth headers and timeout
@@ -55,34 +56,74 @@ async function fetchWithHeaders(url, headers = {}, options = {}) {
 
   const timeout = options.timeout || 30000;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();          // 必须 abort 内部 controller；直接 abort 调用方的 signal 不会中断本次 fetch
+  }, timeout);
+
+  // 把调用方的取消信号「链接」到内部 controller：既保留超时能力，也响应任务取消
+  const externalSignal = options.signal;
+  let onExternalAbort = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else {
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   try {
     const res = await fetch(url, {
       method: options.method || 'GET',
       headers: reqHeaders,
-      signal: options.signal ? options.signal : controller.signal,
+      signal: controller.signal,
       // include：offscreen 文档带扩展源，对受保护站点不一定有会话 cookie，
       // 但至少能在同源/已授权场景带上；跨站凭据的兜底由上面的 DNR 规则负责。
       credentials: 'include'
     });
-    clearTimeout(timeoutId);
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     }
     return res;
   } catch (err) {
-    clearTimeout(timeoutId);
+    if (timedOut) {
+      throw new Error(`请求超时（${Math.round(timeout / 1000)}s）: ${url}`);
+    }
     throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    if (onExternalAbort && externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
-// 全局限速闸门：保证任意两次 HTTP 请求之间至少间隔 intervalMs 毫秒（防止高频请求触发站点风控/封 IP）
-let _lastReqAt = 0;
-async function rateGate(intervalMs) {
-  if (!intervalMs || intervalMs <= 0) return;
-  const waitMs = _lastReqAt + intervalMs - Date.now();
-  if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
-  _lastReqAt = Date.now();
+// 按站点限速：同一 host 两次请求至少间隔 intervalMs，不同站点互不阻塞。
+// （旧的全局闸门会把 6 个并发 worker 压成约 1 请求/秒，整体下载慢一个数量级。）
+const _lastReqByHost = new Map();
+const _rateChains = new Map();
+function rateGate(intervalMs, url) {
+  if (!intervalMs || intervalMs <= 0) return Promise.resolve();
+  let host = '*';
+  try { host = new URL(url, self.location.href).host || '*'; } catch (e) {}
+  const prev = _rateChains.get(host) || Promise.resolve();
+  const next = prev.then(async () => {
+    const last = _lastReqByHost.get(host) || 0;
+    const waitMs = last + intervalMs - Date.now();
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    _lastReqByHost.set(host, Date.now());
+  });
+  _rateChains.set(host, next.catch(() => {}));
+  return next;
+}
+// 有 EXT-X-BYTERANGE 的分片：同一 URL 可能承载多段字节，必须带 Range 请求
+function segmentRequestHeaders(baseHeaders, seg) {
+  const base = baseHeaders || {};
+  if (!seg || !seg.byteRange) return base;
+  const offset = Math.max(0, Number(seg.byteRange.offset) || 0);
+  const length = Math.max(0, Number(seg.byteRange.length) || 0);
+  if (!length) return base;
+  return { ...base, Range: `bytes=${offset}-${offset + length - 1}` };
 }
 // Parse M3U8 content
 function parseM3u8(content, baseUrl) {
@@ -115,18 +156,45 @@ function parseM3u8(content, baseUrl) {
 
   // Media Playlist
   let keyInfo = null;
+  let initSegmentUrl = null;
+  let initSegmentByteRange = null;
   const segments = [];
   let currentDuration = 0;
   let segmentIndex = 0;
+  let pendingByteRange = null;
+  let pendingDiscontinuity = false;
+  let isVOD = false;
+  const lastRangeEndByUrl = new Map();
+
+  function parseByteRangeSpec(text) {
+    // 语法：<length>[@<offset>]；省略 offset 时表示紧接同一资源上一段
+    const m = String(text || '').match(/^(\d+)(?:@(\d+))?$/);
+    if (!m) return null;
+    return { length: parseInt(m[1], 10), offset: m[2] == null ? null : parseInt(m[2], 10) };
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (line.startsWith('#EXT-X-KEY:')) {
+    if (line.startsWith('#EXT-X-MAP:')) {
+      // fMP4/CMAF：初始化段（moov）单独一个文件，必须下载并置于所有分片之前
+      const mapMatch = line.match(/URI="([^"]+)"/i);
+      if (mapMatch) initSegmentUrl = new URL(mapMatch[1], baseUrl).href;
+      const mapRange = line.match(/BYTERANGE="([^"]+)"/i);
+      if (mapRange) initSegmentByteRange = parseByteRangeSpec(mapRange[1]);
+    } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+      pendingByteRange = parseByteRangeSpec(line.slice('#EXT-X-BYTERANGE:'.length));
+    } else if (line.startsWith('#EXT-X-DISCONTINUITY')) {
+      pendingDiscontinuity = true;
+    } else if (line.startsWith('#EXT-X-ENDLIST')) {
+      isVOD = true;
+    } else if (line.startsWith('#EXT-X-KEY:')) {
       const methodMatch = line.match(/METHOD=([A-Z0-9-]+)/i);
       const uriMatch = line.match(/URI="([^"]+)"/i);
       const ivMatch = line.match(/IV=0x([0-9a-fA-F]+)/i);
 
-      if (methodMatch && methodMatch[1] !== 'NONE') {
+      if (methodMatch && methodMatch[1] === 'NONE') {
+        keyInfo = null;  // 密钥作用域结束，后续分片是明文，不能沿用上一段的 key
+      } else if (methodMatch) {
         keyInfo = {
           method: methodMatch[1],
           uri: uriMatch ? new URL(uriMatch[1], baseUrl).href : '',
@@ -137,17 +205,48 @@ function parseM3u8(content, baseUrl) {
       const match = line.match(/#EXTINF:([\d.]+)/);
       currentDuration = match ? parseFloat(match[1]) : 0;
     } else if (!line.startsWith('#')) {
+      const url = new URL(line, baseUrl).href;
+      let byteRange = null;
+      if (pendingByteRange) {
+        const offset = pendingByteRange.offset == null
+          ? (lastRangeEndByUrl.get(url) || 0)
+          : pendingByteRange.offset;
+        byteRange = { offset, length: pendingByteRange.length };
+        lastRangeEndByUrl.set(url, offset + pendingByteRange.length);
+      }
       segments.push({
         index: segmentIndex++,
-        url: new URL(line, baseUrl).href,
+        url,
         duration: currentDuration,
-        key: keyInfo ? { ...keyInfo } : null
+        key: keyInfo ? { ...keyInfo } : null,
+        byteRange,
+        discontinuity: pendingDiscontinuity
       });
       currentDuration = 0;
+      pendingByteRange = null;
+      pendingDiscontinuity = false;
     }
   }
 
-  return { isMaster: false, segments, keyInfo };
+  return { isMaster: false, segments, keyInfo, initSegment: initSegmentUrl, initSegmentByteRange, isVOD };
+}
+
+// 按用户偏好从 Master Playlist 变体中选择：highest / lowest / 具体高度（如 1080）
+function pickVariantByPreference(variants, preference) {
+  const list = (variants || []).slice().sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+  if (!list.length) return null;
+  const pref = String(preference || 'highest').toLowerCase();
+  if (pref === 'highest' || pref === 'auto') return list[0];
+  if (pref === 'lowest') return list[list.length - 1];
+  const cap = parseInt(pref, 10);
+  if (!cap) return list[0];
+  const heightOf = (v) => {
+    const m = String(v.resolution || '').match(/\d+x(\d+)/i);
+    return m ? parseInt(m[1], 10) : 0;
+  };
+  // 选不超过上限的最高档；全都高于上限时退回最低档，避免无片可下
+  const candidates = list.filter(v => { const h = heightOf(v); return h > 0 && h <= cap; });
+  return candidates[0] || list[list.length - 1];
 }
 
 // Convert sequence number to 16-byte Uint8Array IV
@@ -193,6 +292,7 @@ async function startM3u8Download(mediaItem, options = {}) {
   const concurrency = options.concurrency || 6;
   const maxRetries = options.retries || 3;
   const rateLimitMs = Math.max(0, Number(options.rateLimit ?? 1000) || 0);
+  const preferredQuality = options.preferredQuality || 'highest';
   const headers = mediaItem.headers || {};
 
   function sendProgress(data) {
@@ -208,20 +308,19 @@ async function startM3u8Download(mediaItem, options = {}) {
     sendProgress({ status: 'fetching_m3u8', message: '正在拉取与解析 M3U8 索引文件...', percent: 0 });
 
     // 0. 注入抓到的防盗链凭据（Referer/Cookie 无法由 fetch headers 设置，必须走 DNR）
-    await installDnrHeaders(mediaItem);
+    await installDnrHeaders(mediaItem, taskId);
 
     // 1. Fetch M3U8
-    await rateGate(rateLimitMs);
+    await rateGate(rateLimitMs, mediaItem.url);
     const m3u8Res = await fetchWithHeaders(mediaItem.url, headers, { signal: abortController.signal });
     const m3u8Text = await m3u8Res.text();
     let parsed = parseM3u8(m3u8Text, mediaItem.url);
 
-    // If Master Playlist, pick highest bandwidth
+    // If Master Playlist, pick by user preference (default highest)
     if (parsed.isMaster && parsed.variants && parsed.variants.length > 0) {
-      parsed.variants.sort((a, b) => b.bandwidth - a.bandwidth);
-      const chosenVariant = parsed.variants[0];
-      sendProgress({ status: 'fetching_variant', message: `解析到多分辨率自适应流，选择最高画质: ${chosenVariant.resolution}...`, percent: 2 });
-        await rateGate(rateLimitMs);
+      const chosenVariant = pickVariantByPreference(parsed.variants, preferredQuality);
+      sendProgress({ status: 'fetching_variant', message: `解析到多分辨率自适应流，选择画质: ${chosenVariant.resolution}...`, percent: 2 });
+        await rateGate(rateLimitMs, chosenVariant.url);
         const subRes = await fetchWithHeaders(chosenVariant.url, headers, { signal: abortController.signal });
       const subText = await subRes.text();
       parsed = parseM3u8(subText, chosenVariant.url);
@@ -230,6 +329,10 @@ async function startM3u8Download(mediaItem, options = {}) {
     const segments = parsed.segments;
     if (!segments || segments.length === 0) {
       throw new Error('M3U8 未包含有效的切片列表');
+    }
+    // fMP4/CMAF：把 EXT-X-MAP 初始化段（仅 moov）插到最前，否则拼接结果没有索引、无法播放
+    if (parsed.initSegment) {
+      segments.unshift({ index: -1, url: parsed.initSegment, duration: 0, key: null, type: 'init', byteRange: parsed.initSegmentByteRange || null });
     }
 
     sendProgress({
@@ -246,7 +349,7 @@ async function startM3u8Download(mediaItem, options = {}) {
       if (seg.key && seg.key.method === 'AES-128' && seg.key.uri) {
         if (!keyCache.has(seg.key.uri)) {
           sendProgress({ status: 'fetching_key', message: '检测到 AES-128 加密切片，正在使用防盗链鉴权拉取秘钥...' });
-          await rateGate(rateLimitMs);
+          await rateGate(rateLimitMs, seg.key.uri);
           const keyRes = await fetchWithHeaders(seg.key.uri, headers, { signal: abortController.signal });
           const keyBuf = await keyRes.arrayBuffer();
           keyCache.set(seg.key.uri, keyBuf);
@@ -258,6 +361,7 @@ async function startM3u8Download(mediaItem, options = {}) {
     const downloadedBuffers = new Array(segments.length);
     let completedCount = 0;
     let totalBytes = 0;
+    const failedSegments = [];       // 记录重试耗尽仍失败的分片，缺片绝不能当成功
     const startTime = Date.now();
 
     async function downloadWorker(queue) {
@@ -271,9 +375,13 @@ async function startM3u8Download(mediaItem, options = {}) {
         while (attempt < maxRetries && !success && !abortController.signal.aborted) {
           attempt++;
           try {
-            await rateGate(rateLimitMs);
-            const res = await fetchWithHeaders(seg.url, headers, { signal: abortController.signal });
+            await rateGate(rateLimitMs, seg.url);
+            const res = await fetchWithHeaders(seg.url, segmentRequestHeaders(headers, seg), { signal: abortController.signal });
             let buf = await res.arrayBuffer();
+            if (!buf || buf.byteLength === 0) throw new Error('分片响应为空');
+            if (seg.byteRange && buf.byteLength !== seg.byteRange.length) {
+              throw new Error(`Range 响应长度不符（期望 ${seg.byteRange.length}，实际 ${buf.byteLength}）`);
+            }
 
             // Decrypt if AES-128
             if (seg.key && seg.key.method === 'AES-128') {
@@ -284,7 +392,8 @@ async function startM3u8Download(mediaItem, options = {}) {
               }
             }
 
-            downloadedBuffers[index] = buf;
+            // 立即转成 Blob：浏览器可把大对象落到磁盘/堆外，避免 GB 级视频把 JS 堆撑爆
+            downloadedBuffers[index] = new Blob([buf]);
             totalBytes += buf.byteLength;
             completedCount++;
             success = true;
@@ -305,6 +414,7 @@ async function startM3u8Download(mediaItem, options = {}) {
           } catch (err) {
             if (attempt >= maxRetries) {
               console.error(`切片 #${index} 下载失败超过重试上限:`, err);
+              failedSegments.push({ index, error: (err && err.message) || String(err) });
             }
           }
         }
@@ -324,12 +434,36 @@ async function startM3u8Download(mediaItem, options = {}) {
       return;
     }
 
-    // 4. Transmux TS -> MP4 using mux.js
-    sendProgress({ status: 'transmuxing', message: '正在无损转封装为标准 MP4 格式...', percent: 92 });
+    const failedCount = failedSegments.length;
+    if (failedCount > 0) {
+      sendProgress({
+        status: 'partial',
+        message: `警告：${failedCount}/${segments.length} 个切片重试后仍失败，将用其余 ${completedCount} 个切片生成不完整视频...`,
+        failed: failedCount,
+        total: segments.length,
+        downloaded: completedCount
+      });
+    }
 
-    const { blob: rawBlob, duration } = await transmuxToMp4(downloadedBuffers);
-    // 修补 mvhd/mdhd/tkhd 时长：mux.js 写的是 0xFFFFFFFF(未知)，播放器进度条会失控
-    const mp4Blob = new Blob([mp4PatchDurations(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
+    // fMP4/CMAF 分片（.m4s、带时间段的 .mp4）本身已是 MP4 盒子，直接字节拼接即可；
+    // 只有 MPEG-TS 才需要 mux.js 转封装 —— 把 m4s 硬灌进 mux.js 会产出 0 字节文件。
+    const useFmp4 = isFmp4Segments(segments);
+    sendProgress({
+      status: 'transmuxing',
+      message: useFmp4 ? '正在按 fMP4 规范拼接初始化段与全部分片...' : '正在无损转封装为标准 MP4 格式...',
+      percent: 92
+    });
+
+    const mp4Blob = useFmp4
+      ? concatFmp4Segments(downloadedBuffers)
+      : await (async () => {
+          const { blob: rawBlob, duration } = await transmuxToMp4(
+            downloadedBuffers,
+            failedCount === 0 ? (segments.reduce((sum, seg) => sum + (seg.duration || 0), 0) || undefined) : undefined
+          );
+          // 修补 mvhd/mdhd/tkhd 时长：mux.js 写的是 0xFFFFFFFF(未知)，播放器进度条会失控
+          return new Blob([mp4PatchDurations(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
+        })();
     downloadedBuffers.length = 0; // release TS buffers promptly (large videos can hold GBs)
 
     // 5. Trigger download save
@@ -340,7 +474,8 @@ async function startM3u8Download(mediaItem, options = {}) {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 60) || 'video';
-    const filename = `${safeName}.mp4`;
+    // 有缺片时文件名明确标注，避免用户把残缺文件当成完整下载
+    const filename = failedCount > 0 ? `${safeName}.partial.mp4` : `${safeName}.mp4`;
 
     const blobUrl = URL.createObjectURL(mp4Blob);
     const a = document.createElement('a');
@@ -354,10 +489,13 @@ async function startM3u8Download(mediaItem, options = {}) {
     }, 60000);
 
     sendProgress({
-      status: 'completed',
-      message: `下载与转码完成：${filename} (${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB)`,
+      status: failedCount > 0 ? 'partial' : 'completed',
+      message: failedCount > 0
+        ? `下载完成但不完整：缺 ${failedCount} 个切片，已保存 ${filename} (${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB)`
+        : `下载与转码完成：${filename} (${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB)`,
       percent: 100,
-      filename
+      filename,
+      failed: failedCount
     });
   } catch (err) {
     console.error('[Offscreen Download Error]:', err);
@@ -368,7 +506,7 @@ async function startM3u8Download(mediaItem, options = {}) {
     });
   } finally {
     activeTasks.delete(taskId);
-    await clearDnrHeaders();
+    await clearDnrHeaders(taskId);
   }
 }
 async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
@@ -378,9 +516,6 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
   const concurrency = options.concurrency || 6;
   const maxRetries = options.retries || 3;
   const rateLimitMs = Math.max(0, Number(options.rateLimit ?? 1000) || 0);
-
-  // 分片组没有独立的播放列表条目，凭据挂在第一个分片上（同域同目录，作用域一致）
-  await installDnrHeaders((tsItems && tsItems[0]) || {});
 
   function sendProgress(data) {
     chrome.runtime.sendMessage({
@@ -392,6 +527,10 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
   }
 
   try {
+    // 分片组没有独立的播放列表条目，凭据挂在第一个分片上（同域同目录，作用域一致）。
+    // 必须放在 try 内：安装失败要落到 catch 上报 error，而不是变成未处理的 Promise 拒绝。
+    await installDnrHeaders((tsItems && tsItems[0]) || {}, taskId);
+
     sendProgress({
       status: 'downloading',
       message: `开始多线程拉取 ${tsItems.length} 个 TS 切片并准备合并...`,
@@ -403,6 +542,7 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
     const downloadedBuffers = new Array(tsItems.length);
     let completedCount = 0;
     let totalBytes = 0;
+    const failedItems = [];
     const startTime = Date.now();
     const queue = tsItems.map((_, i) => i);
 
@@ -417,10 +557,15 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
         while (attempt < maxRetries && !success && !abortController.signal.aborted) {
           attempt++;
           try {
-            await rateGate(rateLimitMs);
-            const res = await fetchWithHeaders(item.url, item.headers || {}, { signal: abortController.signal });
+            await rateGate(rateLimitMs, item.url);
+            const res = await fetchWithHeaders(item.url, segmentRequestHeaders(item.headers || {}, item), { signal: abortController.signal });
             const buf = await res.arrayBuffer();
-            downloadedBuffers[idx] = buf;
+            if (!buf || buf.byteLength === 0) throw new Error('分片响应为空');
+            if (item.byteRange && buf.byteLength !== item.byteRange.length) {
+              throw new Error(`Range 响应长度不符（期望 ${item.byteRange.length}，实际 ${buf.byteLength}）`);
+            }
+            // 同上：分片以 Blob 保存，转封装时逐段读取，不再常驻 JS 堆
+            downloadedBuffers[idx] = new Blob([buf]);
             totalBytes += buf.byteLength;
             completedCount++;
             success = true;
@@ -437,7 +582,12 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
               percent,
               speed: `${speedMB} MB/s`
             });
-          } catch (e) {}
+          } catch (e) {
+            if (attempt >= maxRetries) {
+              console.error(`合并切片 #${idx} 下载失败超过重试上限:`, e);
+              failedItems.push({ index: idx, error: (e && e.message) || String(e) });
+            }
+          }
         }
       }
     }
@@ -449,6 +599,17 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
     if (abortController.signal.aborted) {
       sendProgress({ status: 'aborted', message: '切片合并任务已取消' });
       return;
+    }
+
+    const failedCount = failedItems.length;
+    if (failedCount > 0) {
+      sendProgress({
+        status: 'partial',
+        message: `警告：${failedCount}/${tsItems.length} 个切片重试后仍失败，将用其余 ${completedCount} 个切片生成不完整视频...`,
+        failed: failedCount,
+        total: tsItems.length,
+        downloaded: completedCount
+      });
     }
 
     // fMP4/CMAF 分片（.m4s、带时间段的 .mp4）本身已是 MP4 盒子，直接拼接即可；
@@ -464,7 +625,10 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
     const mp4Blob = useFmp4
       ? concatFmp4Segments(downloadedBuffers)
       : await (async () => {
-          const { blob: rawBlob, duration } = await transmuxToMp4(downloadedBuffers);
+          const { blob: rawBlob, duration } = await transmuxToMp4(
+            downloadedBuffers,
+            failedCount === 0 ? (tsItems.reduce((sum, item) => sum + (item.duration || 0), 0) || undefined) : undefined
+          );
           // 与单文件下载一致：补上 mvhd/mdhd/tkhd 的真实时长
           return new Blob([mp4PatchDurations(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
         })();
@@ -472,7 +636,7 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
     const safeTitle = (tsItems[0]?.pageTitle || 'merged_video')
       .replace(/[\\/:*?"<>|]/g, '_')
       .slice(0, 50) || 'merged_video';
-    const filename = `${safeTitle}.mp4`;
+    const filename = failedCount > 0 ? `${safeTitle}.partial.mp4` : `${safeTitle}.mp4`;
 
     const blobUrl = URL.createObjectURL(mp4Blob);
     const a = document.createElement('a');
@@ -486,10 +650,13 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
     }, 60000);
 
     sendProgress({
-      status: 'completed',
-      message: `合并完成！已保存为单个完整文件：${filename} (${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB)`,
+      status: failedCount > 0 ? 'partial' : 'completed',
+      message: failedCount > 0
+        ? `合并完成但不完整：缺 ${failedCount} 个切片，已保存 ${filename} (${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB)`
+        : `合并完成！已保存为单个完整文件：${filename} (${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB)`,
       percent: 100,
-      filename
+      filename,
+      failed: failedCount
     });
   } catch (err) {
     sendProgress({
@@ -498,7 +665,7 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
     });
   } finally {
     activeTasks.delete(taskId);
-    await clearDnrHeaders();
+    await clearDnrHeaders(taskId);
   }
 }
 
@@ -536,11 +703,14 @@ function tsReadPts(buf, off) {
   return (p32_30 * 2 ** 30) + (p29_15 * 2 ** 15) + p14_0;
 }
 
-function tsProbeDuration(buffers) {
+async function tsProbeDuration(buffers) {
   const ptsList = [];
   for (const buf of buffers) {
     if (!buf) continue;
-    const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    // Blob 逐段读入，读完即释放；只保留 PTS 数字
+    const b = buf instanceof Blob
+      ? new Uint8Array(await buf.arrayBuffer())
+      : (buf instanceof Uint8Array ? buf : new Uint8Array(buf));
     for (let p = 0; p + TS_PACKET_SIZE <= b.length; p += TS_PACKET_SIZE) {
       if (b[p] !== 0x47) continue;                              // sync byte
       if ((b[p + 1] & 0x40) === 0) continue;                    // 仅看 PES 起始包
@@ -579,8 +749,9 @@ function tsProbeDuration(buffers) {
 function mp4PatchDurations(input, seconds) {
   if (!seconds || !isFinite(seconds) || seconds <= 0) return input;
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  const out = new Uint8Array(bytes);            // 复制一份，不改调用方数据
-  const view = new DataView(out.buffer);
+  // 调用方传入的是刚读出的成品 ArrayBuffer，直接原地修改，避免峰值内存再翻一倍
+  const out = bytes;
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   const typeAt = (off) => String.fromCharCode(out[off + 4], out[off + 5], out[off + 6], out[off + 7]);
 
   function walk(off, end) {
@@ -614,20 +785,18 @@ function mp4PatchDurations(input, seconds) {
   return out;
 }
 
-function transmuxToMp4(tsBuffers, knownDuration) {
+async function transmuxToMp4(tsBuffers, knownDuration) {
+  const usable = (tsBuffers || []).filter(b => b && (b.size != null ? b.size : b.byteLength) > 0);
+  if (usable.length === 0) throw new Error('没有可转封装的 TS 分片数据');
+  const duration = knownDuration || await tsProbeDuration(usable);
+
+  if (typeof muxjs === 'undefined' || !muxjs.mp4 || !muxjs.mp4.Transmuxer) {
+    // Fallback if muxjs is unavailable: concatenate raw buffers
+    return { blob: new Blob(usable, { type: 'video/mp2t' }), duration };
+  }
+
   return new Promise((resolve, reject) => {
     try {
-      const usable = (tsBuffers || []).filter(b => b && b.byteLength > 0);
-      if (usable.length === 0) {
-        reject(new Error('没有可转封装的 TS 分片数据'));
-        return;
-      }
-
-      if (typeof muxjs === 'undefined' || !muxjs.mp4 || !muxjs.mp4.Transmuxer) {
-        // Fallback if muxjs is unavailable: concatenate raw buffers
-        resolve(new Blob(usable, { type: 'video/mp2t' }));
-        return;
-      }
 
       // keepOriginalTimestamps 必须关掉：开启时 mux.js 会把各分片原始 PTS 原样搬进 mp4，
       // 若首片 PTS 不从 0 开始（实测素材从 1.423s 开始），产物开头会留一段空档，
@@ -645,7 +814,6 @@ function transmuxToMp4(tsBuffers, knownDuration) {
         if (initSegment) parts.push(initSegment);
         parts.push(...mp4Segments);
         // 用分片 PTS 推出的真实时长为 mvhd/mdhd/tkhd 补上时长（mux.js 写的是"未知"）
-        const duration = knownDuration || tsProbeDuration(usable);
         const blob = new Blob(parts, { type: 'video/mp4' });
         resolve({ blob, duration });
       };
@@ -665,15 +833,19 @@ function transmuxToMp4(tsBuffers, knownDuration) {
         if (doneCount >= usable.length) settle();
       });
 
-      // Feed segments in sequence：逐段 push + flush，保证每段都有自己的片长信息
-      for (const buf of usable) {
-        transmuxer.push(new Uint8Array(buf));
-        transmuxer.flush();
-      }
-
-      // 兜底：若 mux.js 少发了 done，等一小段空闲时间后按已收集到的内容结算，
-      // 避免下载任务永远卡在「转封装中」。已正常 done 的情况下 settle 幂等。
-      setTimeout(settle, 1500);
+      // Feed segments in sequence：逐段从 Blob 读取并 push + flush。
+      // 任何时刻 JS 堆里最多只有一个 TS 分片，避免 GB 级视频峰值内存。
+      (async () => {
+        for (const buf of usable) {
+          const bytes = buf instanceof Blob ? new Uint8Array(await buf.arrayBuffer()) : new Uint8Array(buf);
+          transmuxer.push(bytes);
+          transmuxer.flush();
+        }
+      })().then(() => {
+        // 兜底：若 mux.js 少发了 done，等一小段空闲时间后按已收集到的内容结算，
+        // 避免下载任务永远卡在「转封装中」。已正常 done 的情况下 settle 幂等。
+        setTimeout(settle, 1500);
+      }).catch(reject);
     } catch (e) {
       reject(e);
     }
@@ -683,8 +855,9 @@ function transmuxToMp4(tsBuffers, knownDuration) {
 // fMP4/CMAF 分片拼接：初始化段（moov）+ 各分片（moof+mdat）按顺序直接字节拼接，
 // 产出的就是标准 fMP4 文件，无需也绝不能经过 mux.js 转封装。
 function concatFmp4Segments(buffers) {
-  const parts = buffers.filter(b => b && b.byteLength > 0);
+  const parts = buffers.filter(b => b && (b.size != null ? b.size : b.byteLength) > 0);
   if (!parts.length) throw new Error('没有可拼接的分片数据');
+  // parts 都是 Blob 时直接组合，不把全部字节复制进一块新的 ArrayBuffer
   return new Blob(parts, { type: 'video/mp4' });
 }
 
@@ -713,13 +886,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       controller.abort();
       sendResponse({ ok: true, aborted: true });
     } else {
-      // 任务可能已结束或 taskId 不匹配 —— 兜底中止全部在途任务，确保「取消」永远有效
-      let count = 0;
-      for (const ctrl of activeTasks.values()) {
-        ctrl.abort();
-        count++;
-      }
-      sendResponse({ ok: true, aborted: count > 0, fallback: true, running: count });
+      // 只取消指定任务：旧实现找不到 taskId 时会 abort 全部任务，
+      // 侧边栏对已结束任务的延迟取消会误杀其它正在下载的任务。
+      sendResponse({ ok: false, aborted: false, notFound: true, taskId: message.taskId });
     }
     return false;
   }

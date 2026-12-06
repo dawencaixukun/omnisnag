@@ -13,6 +13,7 @@ const state = {
   mediaItems: [],
   foldTs: true,
   expandedTsGroups: new Set(),
+  expandedCards: new Set(),   // 已展开详情的媒体卡（键=资源根目录，与归组口径一致）
   historyItems: [],
   historyQuery: '',
   historyDomain: '',        // 当前展示的历史域名
@@ -41,6 +42,7 @@ const state = {
     concurrency: 6,
     retries: 3,
     rateLimit: 1000,
+    preferredQuality: 'highest',   // 本地下载：Master Playlist 首选清晰度
     // VPS 远程下载桥接（接口契约已定稿：/api/ext/m3u8/* + X-Ext-Token）
     // 本项目主导路径是「放到 VPS 下载」，因此默认开启；浏览器内下载为备用。
     vps: {
@@ -49,6 +51,7 @@ const state = {
       token: '',
       timeout: 20000,
       autoPush: false,
+      remoteDir: '',
       pollMs: 2000
     }
   }
@@ -95,6 +98,10 @@ function registerRealtimeListeners() {
     }
     if (message.type === 'DOWNLOAD_PROGRESS' && message.target === 'sidepanel') {
       handleDownloadProgress(message);
+    }
+    if (message.type === 'STORAGE_ERROR' && message.target === 'sidepanel') {
+      // 后台写盘失败（配额/持久化异常）必须让用户看见，否则表现为「历史莫名不更新」
+      uiToast(`存储写入失败（${message.area || 'storage'}）：${message.error || '未知错误'}`, 'error');
     }
   });
 
@@ -435,9 +442,9 @@ function initNavigation() {
       // 通道 A：postMessage 直达宿主内容脚本（最可靠）
       try { window.parent.postMessage({ __omniSnag: 'closePopup' }, '*'); } catch (e) {}
       // 通道 B：经后台转发到宿主标签的内容脚本（兜底）
-      try { chrome.runtime.sendMessage({ type: 'RELAY_TO_HOST_TAB', payload: { type: 'CLOSE_LINKS_POPUP' } }); } catch (e) {}
+      try { chrome.runtime.sendMessage({ type: 'RELAY_TO_HOST_TAB', payload: { type: 'CLOSE_OVERLAY_PANEL' } }); } catch (e) {}
       // 通道 C：直接给内容脚本发消息（侧边栏等非 iframe 场景可用）
-      try { chrome.runtime.sendMessage({ type: 'CLOSE_LINKS_POPUP' }); } catch (e) {}
+      try { chrome.runtime.sendMessage({ type: 'CLOSE_OVERLAY_PANEL' }); } catch (e) {}
     };
 
     const closeBtn = document.getElementById('btnCloseEmbedded');
@@ -445,6 +452,28 @@ function initNavigation() {
       closeBtn.style.display = 'flex';
       closeBtn.addEventListener('click', requestClose);
     }
+
+    // 紧凑模式：宿主浮窗高度收窄，本页同步隐藏说明区与批量采集区，
+    // 让 420px 宽的浮窗把纵向空间全部还给嗅探列表。
+    const compactBtn = document.getElementById('btnCompact');
+    const applyCompact = (on) => {
+      document.body.classList.toggle('compact', !!on);
+      if (compactBtn) compactBtn.classList.toggle('is-on', !!on);
+    };
+    if (compactBtn) {
+      compactBtn.style.display = 'flex';
+      compactBtn.addEventListener('click', () => {
+        const on = !document.body.classList.contains('compact');
+        applyCompact(on);
+        try { window.parent.postMessage({ __omniSnag: 'setCompact', on }, '*'); } catch (e) {}
+      });
+    }
+    window.addEventListener('message', (e) => {
+      // 只接受父窗口消息：避免页面内任意脚本 postMessage 伪造 compact 指令
+      if (e.source !== window.parent) return;
+      const d = e.data;
+      if (d && typeof d === 'object' && d.__omniSnag === 'compact') applyCompact(d.on);
+    });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') requestClose();
     });
@@ -500,7 +529,16 @@ async function loadSettings() {
   document.getElementById('settingRateLimit').value = rateLimit;
   document.getElementById('valRateLimit').textContent = rateLimit;
 
+  const quality = state.settings.preferredQuality || 'highest';
+  const qualityEl = document.getElementById('settingPreferredQuality');
+  if (qualityEl) qualityEl.value = quality;
+
   applyVpsSettingsToUi();
+  syncSpeedSegment();
+  updateAdvDlSummary();
+  updateVpsConnUi();
+  updateBlacklistSummary();
+  updateFooterState(false);
   updateVpsButtonsVisibility();
 }
 
@@ -526,8 +564,25 @@ function applyVpsSettingsToUi() {
   const timeoutLbl = document.getElementById('valVpsTimeout');
   if (timeoutLbl) timeoutLbl.textContent = timeoutSec;
   set('vpsAutoPush', v.autoPush);
+  set('vpsRemoteDir', v.remoteDir);
   const pollEl = document.getElementById('vpsAutoPoll');
   if (pollEl) pollEl.checked = !!v.autoPoll;
+}
+
+// 公网 http 会明文传输 Token，保存前先拦截；本地/内网地址保持可用
+function vpsBaseUrlSecurityError(baseUrl) {
+  if (!baseUrl) return '';
+  let u;
+  try { u = new URL(baseUrl); } catch (e) { return '服务器地址格式不合法'; }
+  if (u.protocol === 'https:') return '';
+  if (u.protocol !== 'http:') return '服务器地址只支持 http:// 或 https://';
+  const h = String(u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const isLocal = h === 'localhost' || h === '::1' || h === '0.0.0.0' ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+    h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.internal') ||
+    (!h.includes('.') && !/^\d+$/.test(h));
+  return isLocal ? '' : '公网地址必须使用 https://（http:// 会明文传输 Token）';
 }
 
 // 从 VPS 设置表单收集为配置对象（供保存与连通性测试共用）
@@ -544,9 +599,93 @@ function collectVpsSettingsFromUi() {
     timeout: Math.min(120000, Math.max(5000,
       (parseInt($('vpsTimeout') ? $('vpsTimeout').value : '20', 10) || 20) * 1000)),
     autoPush: $('vpsAutoPush') ? $('vpsAutoPush').checked : false,
+    remoteDir: (($('vpsRemoteDir') ? $('vpsRemoteDir').value : '') || '').trim(),
     autoPoll: $('vpsAutoPoll') ? $('vpsAutoPoll').checked : true,
     pollMs: 2000
   };
+}
+
+// ---- 归档目录选择器（remote_dir）----
+// 目录浏览走服务端 /api/ext/m3u8/dirs；选中的目录写进 vpsRemoteDir，保存设置后随 submit 提交。
+let _vpsDirPath = '/';
+
+function openVpsDirPicker() {
+  const box = document.getElementById('vpsDirPicker');
+  if (!box) return;
+  const show = box.style.display === 'none' || !box.style.display;
+  box.style.display = show ? 'block' : 'none';
+  if (show) loadVpsDir(_vpsDirPath || '/');
+}
+
+function loadVpsDir(path) {
+  const box = document.getElementById('vpsDirPicker');
+  const listEl = document.getElementById('vpsDirList');
+  const crumbEl = document.getElementById('vpsDirCrumb');
+  if (!listEl) return;
+  listEl.innerHTML = '<div class="form-hint">读取中…</div>';
+  vpsSend('VPS_DIRS', { path: path || '/' }).then((res) => {
+    if (!res.success) {
+      listEl.innerHTML = '<div class="form-hint" style="color:var(--danger);">✗ ' +
+        escapeHtml((res.error || '读取目录失败') + vpsErrorHint(res)) + '</div>';
+      return;
+    }
+    _vpsDirPath = res.path || '/';
+    const segs = _vpsDirPath === '/' ? [] : _vpsDirPath.split('/').filter(Boolean);
+    if (crumbEl) {
+      const parts = ['<a href="javascript:void(0)" data-dir="/">根目录</a>'];
+      let acc = '';
+      segs.forEach((s) => {
+        acc += '/' + s;
+        parts.push('<a href="javascript:void(0)" data-dir="' + escapeHtml(acc) + '">' + escapeHtml(s) + '</a>');
+      });
+      crumbEl.innerHTML = parts.join(' / ');
+      crumbEl.querySelectorAll('a[data-dir]').forEach((a) => {
+        a.addEventListener('click', () => loadVpsDir(a.getAttribute('data-dir')));
+      });
+    }
+    const dirs = Array.isArray(res.dirs) ? res.dirs : [];
+    let html = '';
+    if (_vpsDirPath !== '/') {
+      const up = _vpsDirPath.replace(/\/[^/]+$/, '') || '/';
+      html += '<div class="vps-dir-row" data-dir="' + escapeHtml(up) + '" data-up="1" style="display:flex;justify-content:space-between;padding:6px 8px;border-radius:6px;cursor:pointer;">⬆️ 上一级</div>';
+    }
+    if (!dirs.length) {
+      html += '<div class="form-hint" style="padding:6px 8px;">该目录下没有子目录</div>';
+    }
+    dirs.forEach((d) => {
+      html += '<div class="vps-dir-row" data-dir="' + escapeHtml(d.path) + '" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;cursor:pointer;">' +
+        '<span>📁 ' + escapeHtml(d.name) + '</span>' +
+        '<button class="btn btn-sm btn-outline vps-dir-pick" data-dir="' + escapeHtml(d.path) + '">选这个</button>' +
+        '</div>';
+    });
+    html += '<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">' +
+      '<button class="btn btn-sm btn-primary" id="vpsDirUseCur">✔ 用当前目录（' + escapeHtml(_vpsDirPath) + '）</button>' +
+      '</div>';
+    listEl.innerHTML = html;
+
+    listEl.querySelectorAll('.vps-dir-row').forEach((row) => {
+      row.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.classList && ev.target.classList.contains('vps-dir-pick')) return;
+        loadVpsDir(row.getAttribute('data-dir'));
+      });
+    });
+    listEl.querySelectorAll('.vps-dir-pick').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        pickVpsDir(btn.getAttribute('data-dir'));
+      });
+    });
+    const useCur = document.getElementById('vpsDirUseCur');
+    if (useCur) useCur.addEventListener('click', () => pickVpsDir(_vpsDirPath));
+  });
+}
+
+function pickVpsDir(dir) {
+  const input = document.getElementById('vpsRemoteDir');
+  if (input) input.value = dir === '/' ? '' : dir;
+  const box = document.getElementById('vpsDirPicker');
+  if (box) box.style.display = 'none';
+  uiToast(dir === '/' ? '已清除归档目录（将使用服务端默认目录）' : ('归档目录：' + dir), 'success');
 }
 
 // ---- 嗅探黑名单（设置面板）----
@@ -601,6 +740,7 @@ function renderBlacklist() {
   const searchEl = document.getElementById('blSearchInput');
   const items = state.blacklist || [];
   if (countEl) countEl.textContent = String(items.length);
+  updateBlacklistSummary();   // 同步折叠头「N 个域名」摘要
   if (!listEl) return;
   const kw = String((searchEl && searchEl.value) || '').trim().toLowerCase();
   const matched = kw ? items.filter(e => e.indexOf(kw) !== -1) : items;
@@ -759,6 +899,8 @@ function initBlacklistEvents() {
 
 function initSettingsEvents() {
 
+  initSettingsPageExtras();
+
   const concurrencyInput = document.getElementById('settingConcurrency');
   concurrencyInput.addEventListener('input', (e) => {
     document.getElementById('valConcurrency').textContent = e.target.value;
@@ -783,6 +925,9 @@ function initSettingsEvents() {
 
   // VPS 连通性测试：用表单当前值（可能尚未保存）打一次 /tasks，
   // 既验证地址可达，又验证 X-Ext-Token 是否正确，且不会真的触发下载。
+  const vpsDirPickBtn = document.getElementById('btnPickVpsDir');
+  if (vpsDirPickBtn) vpsDirPickBtn.addEventListener('click', openVpsDirPicker);
+
   const testVpsBtn = document.getElementById('btnTestVps');
   if (testVpsBtn) {
     testVpsBtn.addEventListener('click', () => {
@@ -847,11 +992,25 @@ function initSettingsEvents() {
     state.settings.retries = parseInt(document.getElementById('settingRetries').value, 10);
     const rlVal = parseInt(document.getElementById('settingRateLimit').value, 10);
     state.settings.rateLimit = Number.isFinite(rlVal) && rlVal >= 0 ? rlVal : 1000;
+    const qualityEl = document.getElementById('settingPreferredQuality');
+    state.settings.preferredQuality = qualityEl ? qualityEl.value : 'highest';
     state.settings.vps = collectVpsSettingsFromUi();
+
+    if (state.settings.vps.enabled && state.settings.vps.baseUrl) {
+      const secErr = vpsBaseUrlSecurityError(state.settings.vps.baseUrl);
+      if (secErr) {
+        uiAlert(secErr + '。\n\n如服务器在本地/内网（localhost、127.x、10.x、192.168.x、172.16-31.x 或单标签主机名），可继续使用 http://。', { kind: 'error', title: '服务器地址不安全' });
+        return;
+      }
+    }
 
     await chrome.storage.local.set({ snifferSettings: state.settings });
 
     applyVpsSettingsToUi();
+    syncSpeedSegment();
+    updateAdvDlSummary();
+    updateVpsConnUi();
+    updateFooterState(false);
     updateVpsButtonsVisibility();
     // 启用状态可能刚变化，重渲染卡片让「探测并推送」按钮立即出现/消失
     renderMediaList();
@@ -862,6 +1021,255 @@ function initSettingsEvents() {
     toast.style.display = 'block';
     setTimeout(() => { toast.style.display = 'none'; }, 2000);
   });
+}
+
+// ==================== 设置页通透化交互（折叠区 / 速度档 / 状态条 / 恢复默认） ====================
+
+// 速度三档 → (并发, 重试, 同站间隔 ms)。手动改高级参数后摘要显示「自定义」。
+const SPEED_PRESETS = {
+  stable:   { concurrency: 3,  retries: 4, rateLimit: 1500 },
+  balanced: { concurrency: 6,  retries: 3, rateLimit: 1000 },
+  fast:     { concurrency: 12, retries: 2, rateLimit: 300  },
+};
+
+// 三个滑块当前组合落在哪个预设；不匹配返回 null（即「自定义」）
+function matchSpeedPreset(c, r, rl) {
+  for (const [name, p] of Object.entries(SPEED_PRESETS)) {
+    if (p.concurrency === c && p.retries === r && p.rateLimit === rl) return name;
+  }
+  return null;
+}
+
+function applySpeedPreset(name) {
+  const p = SPEED_PRESETS[name];
+  if (!p) return;
+  document.getElementById('settingConcurrency').value = p.concurrency;
+  document.getElementById('valConcurrency').textContent = p.concurrency;
+  document.getElementById('settingRetries').value = p.retries;
+  document.getElementById('valRetries').textContent = p.retries;
+  document.getElementById('settingRateLimit').value = p.rateLimit;
+  document.getElementById('valRateLimit').textContent = p.rateLimit;
+  updateAdvDlSummary();
+  updateFooterState(true);
+}
+
+// 速度 segmented：按当前滑块值高亮对应档位（自定义则全部不高亮）
+function syncSpeedSegment() {
+  const seg = document.getElementById('speedSeg');
+  if (!seg) return;
+  const c = parseInt(document.getElementById('settingConcurrency').value, 10);
+  const r = parseInt(document.getElementById('settingRetries').value, 10);
+  const rl = parseInt(document.getElementById('settingRateLimit').value, 10);
+  const cur = matchSpeedPreset(c, r, rl);
+  seg.querySelectorAll('.speed-opt').forEach((b) => {
+    b.classList.toggle('active', b.dataset.speed === cur);
+  });
+}
+
+// 高级下载参数折叠条摘要：「6 并发 · 3 次重试 · 1000 ms」或「自定义：…」
+function updateAdvDlSummary() {
+  const el = document.getElementById('advDlSummary');
+  if (!el) return;
+  const c = document.getElementById('settingConcurrency').value;
+  const r = document.getElementById('settingRetries').value;
+  const rl = document.getElementById('settingRateLimit').value;
+  const preset = matchSpeedPreset(parseInt(c, 10), parseInt(r, 10), parseInt(rl, 10));
+  if (preset === 'balanced') el.textContent = '6 并发 · 3 次重试 · 1000 ms';
+  else if (preset === 'stable') el.textContent = '稳定档';
+  else if (preset === 'fast') el.textContent = '极速档';
+  else el.textContent = '自定义：' + c + ' 并发 · ' + r + ' 次重试 · ' + rl + ' ms';
+}
+
+// 折叠/展开一个 disclosure 区（chevron 旋转 + body 显隐）
+function toggleDisclosure(headId, bodyId, chevId, forceOpen) {
+  const head = document.getElementById(headId);
+  const body = document.getElementById(bodyId);
+  const chev = document.getElementById(chevId);
+  if (!head || !body) return;
+  const open = forceOpen != null ? forceOpen : head.dataset.open !== '1';
+  head.dataset.open = open ? '1' : '0';
+  body.style.display = open ? '' : 'none';
+  if (chev) chev.classList.toggle('open', open);
+}
+
+// VPS 连接状态：pill / 底部状态条 / 折叠区摘要，三处一起刷
+function updateVpsConnUi() {
+  const pill = document.getElementById('vpsConnPill');
+  const footText = document.getElementById('vpsFootText');
+  const footDot = document.getElementById('vpsFootDot');
+  const footServer = document.getElementById('vpsFootServer');
+  const caption = document.getElementById('vpsConnCaption');
+  const vps = state.settings.vps || {};
+  const enabled = !!vps.enabled;
+  const baseUrl = (vps.baseUrl || '').trim();
+
+  let cls, label;
+  if (!enabled) {
+    cls = 'off'; label = '已关闭';
+  } else if (!baseUrl) {
+    cls = 'warn'; label = '未配置';
+  } else if (vpsBaseUrlSecurityError(baseUrl)) {
+    cls = 'warn'; label = '地址不安全';
+  } else {
+    cls = 'ok'; label = '已就绪';
+  }
+
+  if (pill) {
+    pill.textContent = label;
+    pill.classList.remove('ok', 'warn');
+    if (cls !== 'off') pill.classList.add(cls);
+  }
+  if (footText) footText.textContent = label;
+  if (footDot) {
+    footDot.classList.remove('ok', 'warn', 'off');
+    footDot.classList.add(cls);
+  }
+  if (footServer) {
+    footServer.textContent = baseUrl ? baseUrl : '';
+    footServer.title = baseUrl || '';
+  }
+  if (caption) caption.textContent = baseUrl ? baseUrl : '地址、Token 与归档目录';
+}
+
+// 黑名单折叠头摘要：已屏蔽 N 个域名
+function updateBlacklistSummary() {
+  const n = (state.blacklist || []).length;
+  const countEl = document.getElementById('blCount');
+  if (countEl) countEl.textContent = String(n);
+}
+
+// 保存条状态：saved（绿点「已保存」） / dirty（黄点「有未保存更改」）
+function updateFooterState(dirty) {
+  const el = document.getElementById('footerState');
+  if (!el) return;
+  el.classList.toggle('dirty', !!dirty);
+  el.innerHTML = '<span class="state-dot"></span>' + (dirty ? '有未保存更改' : '已保存');
+}
+
+// 输入变化 → 标记有未保存更改（仅挂在设置页可写控件上）
+function markSettingsDirty() {
+  updateFooterState(true);
+}
+
+// 把所有新交互绑到 DOM。loadSettings 之后由 initSettingsEvents 调用。
+function initSettingsPageExtras() {
+  // —— 下载高级参数折叠 ——
+  const advHead = document.getElementById('advDlToggle');
+  if (advHead) {
+    advHead.addEventListener('click', () => toggleDisclosure('advDlToggle', 'advDlBody', 'advDlChevron'));
+  }
+
+  // —— 速度三档 ——
+  const seg = document.getElementById('speedSeg');
+  if (seg) {
+    seg.querySelectorAll('.speed-opt').forEach((b) => {
+      b.addEventListener('click', () => {
+        applySpeedPreset(b.dataset.speed);
+        syncSpeedSegment();
+      });
+    });
+  }
+
+  // —— 手动改滑块：摘要与速度档高亮跟着变 ——
+  ['settingConcurrency', 'settingRetries', 'settingRateLimit'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => {
+      updateAdvDlSummary();
+      syncSpeedSegment();
+      markSettingsDirty();
+    });
+  });
+
+  // —— 黑名单折叠（头整体可点，「管理」按钮同效） ——
+  const blHead = document.getElementById('blToggle');
+  if (blHead) {
+    blHead.addEventListener('click', () => toggleDisclosure('blToggle', 'blBody', 'blChevron'));
+    const mBtn = document.getElementById('blManageBtn');
+    if (mBtn) mBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleDisclosure('blToggle', 'blBody', 'blChevron', true); });
+  }
+
+  // —— VPS 连接折叠（「编辑」同效） ——
+  const vpsHead = document.getElementById('vpsConnToggle');
+  if (vpsHead) {
+    vpsHead.addEventListener('click', () => toggleDisclosure('vpsConnToggle', 'vpsConnBody', 'vpsConnChevron'));
+    const eBtn = document.getElementById('vpsEditBtn');
+    if (eBtn) eBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleDisclosure('vpsConnToggle', 'vpsConnBody', 'vpsConnChevron', true); });
+  }
+
+  // —— VPS 开关拨动：立即刷新状态（保存后生效于业务） ——
+  const vpsEnabledEl = document.getElementById('vpsEnabled');
+  if (vpsEnabledEl) vpsEnabledEl.addEventListener('change', () => {
+    updateVpsConnUi();
+    markSettingsDirty();
+  });
+
+  // —— 支持范围折叠 ——
+  const scopeHead = document.getElementById('scopeToggle');
+  if (scopeHead) {
+    scopeHead.addEventListener('click', () => toggleDisclosure('scopeToggle', 'scopeBody', 'scopeChevron'));
+  }
+
+  // —— 常用控件 / VPS 表单 / 黑名单操作 → dirty 标记 ——
+  const dirtyIds = ['settingPreferredQuality', 'vpsBaseUrl', 'vpsToken', 'vpsRemoteDir', 'vpsTimeout', 'vpsAutoPush', 'vpsAutoPoll'];
+  dirtyIds.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', markSettingsDirty);
+    if (el) el.addEventListener('change', markSettingsDirty);
+  });
+  ['blAddBtn', 'blImportBtn', 'blClearAllBtn'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', () => { updateBlacklistSummary(); markSettingsDirty(); });
+  });
+
+  // —— 恢复默认：确认后写回 UI + storage ——
+  const resetBtn = document.getElementById('btnResetSettings');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', async () => {
+      const ok = await uiConfirm('将把并发、重试、限速、清晰度与 VPS 配置恢复为默认值。\n嗅探历史与黑名单不受影响。', { title: '恢复默认', danger: true, okText: '恢复' });
+      if (!ok) return;
+      const defaults = getDefaultSettings();
+      state.settings = defaults;
+      try { await chrome.storage.local.set({ snifferSettings: defaults }); } catch (e) {}
+      // 回填 UI
+      document.getElementById('settingConcurrency').value = defaults.concurrency;
+      document.getElementById('valConcurrency').textContent = defaults.concurrency;
+      document.getElementById('settingRetries').value = defaults.retries;
+      document.getElementById('valRetries').textContent = defaults.retries;
+      document.getElementById('settingRateLimit').value = defaults.rateLimit;
+      document.getElementById('valRateLimit').textContent = defaults.rateLimit;
+      const q = document.getElementById('settingPreferredQuality');
+      if (q) q.value = defaults.preferredQuality || 'highest';
+      applyVpsSettingsToUi();
+      syncSpeedSegment();
+      updateAdvDlSummary();
+      updateVpsConnUi();
+      updateFooterState(false);
+      updateVpsButtonsVisibility();
+      renderMediaList();
+      setVpsPolling(!!defaults.vps.autoPoll && !!defaults.vps.enabled);
+      uiToast('已恢复默认设置', 'success');
+    });
+  }
+}
+
+// state.settings 的默认值（与 state 初始声明保持一致；恢复默认用）
+function getDefaultSettings() {
+  return {
+    concurrency: 6,
+    retries: 3,
+    rateLimit: 1000,
+    preferredQuality: 'highest',
+    vps: {
+      enabled: true,
+      baseUrl: '',
+      token: '',
+      timeout: 20000,
+      autoPush: false,
+      autoPoll: true,
+      remoteDir: '',
+      pollMs: 2000
+    },
+  };
 }
 
 
@@ -1001,11 +1409,13 @@ function renderMediaList() {
   // 因此必须先缓存并在每轮渲染重新挂回，否则第二轮就取不到节点、渲染中途抛错。
   const emptyState = ensureEmptyState(container, 'mediaEmptyState');
   const countBadge = document.getElementById('mediaCountBadge');
-  const summaryEl = document.getElementById('mediaTotalSummary');
 
   const count = state.mediaItems.length;
   if (countBadge) countBadge.textContent = count;
-  if (summaryEl) summaryEl.textContent = `共 ${count} 个流媒体资源`;
+  // 圆钮角标：面板收起后仍能看到当前页抓到几条，不用反复开合
+  if (window.self !== window.top) {
+    try { window.parent.postMessage({ __omniSnag: 'count', n: count }, '*'); } catch (e) {}
+  }
 
   if (count === 0) {
     emptyState.style.display = 'flex';
@@ -1058,6 +1468,48 @@ function buildGroupCard(group) {
     displayTitle = item.pageTitle || '流媒体资源';
   }
 
+  // —— 卡片瘦身：默认两行（标题行 + 操作行），URL/标签/统计全部收进「详情」折叠层 ——
+  const isCardOpen = state.expandedCards.has(groupKey);
+  // 关键标记（收起态右上角最多一个）：绿色鉴权 / 红色警示
+  let flagHtml = '';
+  if (hasCredential) {
+    flagHtml = '<span class="card-flag flag-ok" title="已捕获鉴权凭据，可直接推送下载">✓ 鉴权</span>';
+  } else if ((!isTsGroup && !playable) || track === 'video' || track === 'audio' || hasInit) {
+    const tip = hasInit ? '含初始化段，需与分片合并'
+      : (track === 'video' ? '仅视频轨（无声音）' : (track === 'audio' ? '仅音频轨（无画面）' : '流片段，需合并后播放'));
+    flagHtml = `<span class="card-flag flag-warn" title="${tip}">⚠</span>`;
+  }
+
+  // 主按钮：VPS 开 → 推送下载；关 → 浏览器下载（无 vps 按钮时浏览器下载升为主按钮样式）
+  const primaryBtn = (vpsButtonHtml() || browserDownloadButtonHtml('btn-download btn-primary'));
+  // 更多菜单项（收进「⋯」，不占卡片空间）
+  const moreItems = [];
+  if (isM3u8) {
+    moreItems.push('<button class="menu-item btn-merge-ts" title="解析清单拉取全部分片后合并（不依赖已嗅探到的切片数）">🧩 全量合并为 MP4</button>');
+  } else if (isTsGroup) {
+    moreItems.push('<button class="menu-item btn-copy-group">📋 复制全部切片直链</button>');
+  } else {
+    moreItems.push('<button class="menu-item btn-merge-ts" title="把已嗅探到的分片直接合并">🧩 合并已捕获分片</button>');
+  }
+  moreItems.push(`<button class="menu-item btn-cli" data-id="${item.id}">⚡ 传参导出 (CLI)</button>`);
+  moreItems.push(`<button class="menu-item btn-copy-url" data-id="${item.id}">📋 复制直链</button>`);
+
+  const actionsHtml = `
+      <div class="card-actions">
+        ${isTsGroup
+          ? `<button class="btn btn-sm btn-primary btn-merge-ts">合并 ${tsList.length} 片为 MP4</button>`
+          : primaryBtn}
+        ${isTsGroup ? '' : `<button class="btn btn-sm btn-outline btn-preview" data-id="${item.id}">预览</button>`}
+        <div class="more-wrap">
+          <button class="btn btn-sm btn-outline btn-more" title="更多操作">⋯</button>
+          <div class="more-menu" style="display:none;">
+            ${moreItems.join('')}
+          </div>
+        </div>
+        <button class="btn-text btn-detail-toggle">${isCardOpen ? '收起详情' : '详情'}</button>
+      </div>`;
+
+  // TS 折叠盒：收进详情层展示（showFold 在函数前部计算）
   const foldedBoxHtml = showFold ? `
       <div class="ts-folded-box">
         <div class="ts-folded-header">
@@ -1069,64 +1521,33 @@ function buildGroupCard(group) {
         </div>
       </div>` : '';
 
-  let actionsHtml;
-  if (isTsGroup) {
-    actionsHtml = `
-      <div class="card-actions">
-        <button class="btn btn-sm btn-primary btn-merge-ts">🧩 合并${tsList.length}片为MP4</button>
-        <button class="btn btn-sm btn-outline btn-cli" data-id="${item.id}">⚡ 传参导出(CLI)</button>
-        <button class="btn btn-sm btn-outline btn-copy-group">📋 复制全部切片</button>
-      </div>`;
-  } else if (isM3u8) {
-    actionsHtml = `
-      <div class="card-actions">
-        <button class="btn btn-sm btn-outline btn-preview" data-id="${item.id}">🎬 预览</button>
-        ${vpsButtonHtml()}
-        ${tsList.length ? `<button class="btn btn-sm btn-outline btn-merge-ts">🧩 合并${tsList.length}片为MP4</button>` : ''}
-        ${browserDownloadButtonHtml('btn-download')}
-        <button class="btn btn-sm btn-outline btn-cli" data-id="${item.id}">⚡ 传参导出(CLI)</button>
-        <button class="btn btn-sm btn-outline btn-copy-url" data-id="${item.id}">📋 复制直链</button>
-      </div>`;
-  } else {
-    actionsHtml = `
-      <div class="card-actions">
-        <button class="btn btn-sm btn-outline btn-preview" data-id="${item.id}">🎬 预览</button>
-        ${vpsButtonHtml()}
-        ${browserDownloadButtonHtml('btn-download')}
-        <button class="btn btn-sm btn-outline btn-cli" data-id="${item.id}">⚡ 传参导出(CLI)</button>
-        <button class="btn btn-sm btn-outline btn-copy-url" data-id="${item.id}">📋 复制直链</button>
-      </div>`;
+  // 详情折叠层：URL + 全部标签 + TS 折叠盒（恒真噪音标签已删除）
+  const detailTags = [];
+  if (hasReferer && !hasCredential) detailTags.push('<span class="tag-pill tag-referer">↪ 仅 Referer 防盗链</span>');
+  if (hasCredential) detailTags.push(`<span class="tag-pill tag-auth">✓ 鉴权凭据（${[h.cookie ? 'Cookie' : '', h.authorization ? 'Authorization' : ''].filter(Boolean).join(' + ')}）</span>`);
+  if (hasInit) detailTags.push('<span class="tag-pill tag-warn">⛔ 含初始化段（仅 moov 元数据）</span>');
+  if (track === 'video' || track === 'audio') {
+    detailTags.push(`<span class="tag-pill tag-warn">${track === 'video' ? '⚠️ 仅视频轨（无声音）' : '⚠️ 仅音频轨（无画面）'}</span>`);
   }
+  if (!isTsGroup && !playable) detailTags.push('<span class="tag-pill tag-warn">⛔ 流片段，不能单独播放</span>');
+  if (item.seenCount > 1) detailTags.push(`<span class="tag-pill">🔁 出现 ${item.seenCount} 次</span>`);
+  if (item.contentType) detailTags.push(`<span class="tag-pill">${escapeHtml(item.contentType)}</span>`);
+
+  const detailHtml = `
+      <div class="card-detail" style="${isCardOpen ? '' : 'display:none;'}">
+        <div class="card-url" title="${escapeHtml(item.url)}">${escapeHtml(item.url)}</div>
+        <div class="card-tags">${detailTags.join('')}</div>
+        ${foldedBoxHtml}
+      </div>`;
 
   card.innerHTML = `
       <div class="card-header">
         <span class="format-badge badge-${badgeType}">${badgeType}</span>
         <span class="card-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
+        ${flagHtml}
         <span class="card-size">${item.formattedSize || ''}</span>
       </div>
-      <div class="card-url" title="${escapeHtml(item.url)}">${escapeHtml(item.url)}</div>
-      <div class="card-tags">
-        ${hasCredential
-          ? `<span class="tag-pill tag-auth">✓ 已捕获鉴权凭据（${[h.cookie ? 'Cookie' : '', h.authorization ? 'Authorization' : ''].filter(Boolean).join(' + ')}）</span>`
-          : (hasReferer
-              ? '<span class="tag-pill tag-referer">↪ 仅 Referer 防盗链（无 Cookie/Token）</span>'
-              : '<span class="tag-pill">无特殊防盗链</span>')}
-        ${isM3u8 ? '<span class="tag-pill tag-key">⚡ 支持自适应切片与 AES 解密</span>' : ''}
-        ${isTsGroup ? '<span class="tag-pill tag-highlight">🧩 支持多切片合并为单个完整视频</span>' : ''}
-        ${hasInit ? '<span class="tag-pill tag-warn">⛔ 含初始化段（仅 moov 元数据，不能单独播放）</span>' : ''}
-        ${(track === 'video' || track === 'audio')
-          ? `<span class="tag-pill tag-warn">${track === 'video'
-              ? '⚠️ 仅视频轨（此流无声音，需搭配同作品的音频轨）'
-              : '⚠️ 仅音频轨（此流无画面）'}</span>`
-          : ''}
-        ${(!isTsGroup && !playable)
-          ? '<span class="tag-pill tag-warn">⛔ 这是流片段，不能单独播放或另存为完整视频</span>'
-          : ''}
-        ${item.tsCount ? `<span class="tag-pill tag-highlight">📦 已折叠 ${item.tsCount} 个切片${item.tsBytes ? `（${fmtBytesTotal(item.tsBytes)}）` : ''}</span>` : ''}
-        ${item.seenCount > 1 ? `<span class="tag-pill">🔁 出现 ${item.seenCount} 次</span>` : ''}
-        ${item.contentType ? `<span class="tag-pill">${escapeHtml(item.contentType)}</span>` : ''}
-      </div>
-      ${foldedBoxHtml}
+      ${detailHtml}
       ${actionsHtml}
   `;
 
@@ -1148,7 +1569,7 @@ function buildGroupCard(group) {
   // Merge TS -> single MP4
   const mergeBtn = card.querySelector('.btn-merge-ts');
   if (mergeBtn) {
-    mergeBtn.addEventListener('click', () => triggerMergeTsDownload(tsList));
+    mergeBtn.addEventListener('click', () => triggerMergeTsDownload(tsList, item));
   }
 
   // Common buttons (skip for ts-group which has no single main item actions)
@@ -1163,10 +1584,10 @@ function buildGroupCard(group) {
     pushVpsBtn.addEventListener('click', () => {
       // 单条走「探测 → (master 弹清晰度选择 / media 弹摘要) → 提交」
       pushVpsBtn.disabled = true;
-      pushVpsBtn.textContent = '☁️ 探测中...';
+      pushVpsBtn.textContent = '探测中...';
       probeThenSubmit(item, {}).finally(() => {
         pushVpsBtn.disabled = false;
-        pushVpsBtn.textContent = '☁️ 推送下载(主)';
+        pushVpsBtn.textContent = '推送下载';
       });
     });
   }
@@ -1179,11 +1600,54 @@ function buildGroupCard(group) {
     });
   }
 
+  // —— 详情折叠：切换展开态并按资源根目录记忆 ——
+  const detailToggle = card.querySelector('.btn-detail-toggle');
+  if (detailToggle) {
+    detailToggle.addEventListener('click', () => {
+      const detail = card.querySelector('.card-detail');
+      if (!detail) return;
+      const isOpen = detail.style.display !== 'none';
+      detail.style.display = isOpen ? 'none' : '';
+      detailToggle.textContent = isOpen ? '详情' : '收起详情';
+      if (isOpen) state.expandedCards.delete(groupKey);
+      else state.expandedCards.add(groupKey);
+    });
+  }
+
+  // —— 「⋯」更多菜单：点击开合、点外部关闭、菜单内按钮复用既有 class 绑定 ——
+  const moreBtn = card.querySelector('.btn-more');
+  const moreMenu = card.querySelector('.more-menu');
+  if (moreBtn && moreMenu) {
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const show = moreMenu.style.display === 'none';
+      // 同一时间只开一个菜单
+      document.querySelectorAll('.more-menu').forEach(m => { m.style.display = 'none'; });
+      moreMenu.style.display = show ? 'block' : 'none';
+    });
+    moreMenu.addEventListener('click', (e) => {
+      // 菜单内按钮点击后自动收起（真正的行为由上面的 class 绑定处理）
+      if (e.target.closest('.menu-item')) moreMenu.style.display = 'none';
+    });
+  }
+
   return card;
 }
 
+// 点击卡片其它区域时关闭所有更多菜单（每轮渲染只需注册一次）
+document.addEventListener('click', () => {
+  document.querySelectorAll('.more-menu').forEach(m => { m.style.display = 'none'; });
+});
+
 // Merge TS segments into one MP4 via Offscreen engine
-function triggerMergeTsDownload(tsList) {
+// item（可选）：当它本身是 .m3u8 播放列表条目时，改为按清单拉取「全部」分片再合并。
+// 面板里的切片来自被动嗅探，只含播放器实际请求过的那几片，直接合并必然残缺。
+function triggerMergeTsDownload(tsList, item) {
+  const playlistUrl = item && typeof item.url === 'string' ? item.url : '';
+  if (/\.m3u8($|\?)/i.test(playlistUrl)) {
+    triggerBrowserDownload(item);
+    return;
+  }
   if (!tsList || tsList.length === 0) {
     uiToast('没有可合并的切片', 'warn');
     return;
@@ -1207,7 +1671,8 @@ function triggerMergeTsDownload(tsList) {
     options: {
       concurrency: state.settings.concurrency,
       retries: state.settings.retries,
-      rateLimit: state.settings.rateLimit
+      rateLimit: state.settings.rateLimit,
+      preferredQuality: state.settings.preferredQuality || 'highest'
     }
   }, (res) => {
     if (res && res.success) {
@@ -1289,7 +1754,7 @@ function handleDownloadProgress(msg) {
 
   // 记录/清理当前任务 id，供「取消」按钮使用
   if (msg.taskId) state.currentTaskId = msg.taskId;
-  const finished = ['completed', 'error', 'aborted'].includes(msg.status);
+  const finished = ['completed', 'partial', 'error', 'aborted'].includes(msg.status);
 
   container.style.display = 'block';
   bar.style.width = `${msg.percent || 0}%`;
@@ -1303,7 +1768,8 @@ function handleDownloadProgress(msg) {
     if (btn) btn.disabled = false;
     setTimeout(() => {
       container.style.display = 'none';
-    }, 4000);
+      // 不完整下载多停留一会儿，给用户看清警告文案
+    }, msg.status === 'partial' ? 8000 : 4000);
   } else if (btn) {
     // 任务进行中：确保取消按钮可点
     btn.disabled = false;
@@ -1317,7 +1783,8 @@ function triggerBrowserDownload(item) {
     options: {
       concurrency: state.settings.concurrency,
       retries: state.settings.retries,
-      rateLimit: state.settings.rateLimit
+      rateLimit: state.settings.rateLimit,
+      preferredQuality: state.settings.preferredQuality || 'highest'
     }
   }, (res) => {
     if (res && res.success) {
@@ -1477,20 +1944,6 @@ function uiConfirm(message, opts) {
   return new Promise((resolve) => { state._uiDialogResolve = resolve; });
 }
 
-function copyText(text, successMsg = '已复制') {
-  navigator.clipboard.writeText(text).then(() => {
-    uiToast(successMsg, 'success');
-  }).catch(() => {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-    uiToast(successMsg, 'success');
-  });
-}
-
 // 面板内提示框（仅一个「确定」）。返回 Promise，关闭后 resolve。
 // opts: { title, icon, okText, danger, kind }
 function uiAlert(message, opts) {
@@ -1581,13 +2034,9 @@ function copyText(text, successMsg = '已复制') {
   });
 }
 
-// ==================== VPS 远程下载推送 ====================
-// 后端接口尚未定稿：地址 / 路径 / 方法 / Token / 请求头 / 请求体模板全部在设置里可配置，
-// 实际请求由 Service Worker 发出（不受页面 CORS 限制）。接口定稿后无需改代码。
-
 // ==================== VPS 远程下载桥接 ====================
-// 契约：POST /api/ext/m3u8/resolve | /submit | /cancel | /retry，GET /api/ext/m3u8/tasks
-// 所有请求带 X-Ext-Token 头。实际请求由 Service Worker 发出。
+// 契约（已定稿）：POST /api/ext/m3u8/resolve | /submit | /cancel | /retry | /delete；
+// GET /api/ext/m3u8/tasks | /dirs。所有请求带 X-Ext-Token 头，实际请求由 Service Worker 发出。
 
 // ---- 格式化工具 ----
 function formatSpeed(bps) {
@@ -1630,7 +2079,7 @@ function vpsStateLabel(st) {
 function vpsButtonHtml() {
   const v = state.settings.vps || {};
   if (!v.enabled) return '';
-  return '<button class="btn btn-sm btn-primary btn-push-vps" title="主路径：先探测播放列表（master 会弹出清晰度选择），再提交服务端下载">☁️ 推送下载(主)</button>';
+  return '<button class="btn btn-sm btn-primary btn-push-vps" title="主路径：先探测播放列表（master 会弹出清晰度选择），再提交服务端下载">推送下载</button>';
 }
 
 // 浏览器内下载：已降级为次要路径（mux.js 在扩展里转封装，受内存与功耗限制）。
@@ -2059,8 +2508,7 @@ function fetchVpsTasks(manual) {
     state.vpsActive = Number(res.active) || 0;
     if (hint) {
       hint.textContent = state.vpsTasks.length
-        ? `共 ${state.vpsTasks.length} 个任务` +
-          (state.vpsActive ? `，其中 ${state.vpsActive} 个进行中` : '') + '（进行中优先）。'
+        ? (state.vpsActive ? `${state.vpsActive} 个进行中 · ` : '') + `共 ${state.vpsTasks.length} 个任务`
         : '暂无任务。提交一次下载后这里会出现进度。';
     }
     renderVpsTasks();
@@ -2088,36 +2536,55 @@ function renderVpsTasks() {
     const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
     const indeterminate = total <= 0;
     const st = t.state || '';
+    // phase 比 state 细一档：running 期间还要区分「下载中」与「合并中」
+    const ph = t.phase || st;
+    const merging = ph === 'merging';
+    const isDone = st === 'done';
     const canCancel = st === 'queued' || st === 'running';
     const canRetry = st === 'failed' || st === 'cancelled';
+    const canDelete = isDone || st === 'failed' || st === 'cancelled';
     const name = t.filename || (t.id ? `任务 ${String(t.id).slice(0, 10)}` : '未命名任务');
 
-    const meta = [];
-    meta.push(total > 0 ? `分片 ${done}/${total}` : '分片解析中');
-    if (st === 'running') meta.push(`速度 ${formatSpeed(t.speed_bps)}`);
-    if (t.downloaded_bytes) meta.push(`已下载 ${formatBytes(t.downloaded_bytes)}`);
-    if (t.duration_secs) meta.push(`时长 ${formatDuration(t.duration_secs)}`);
-    if (t.encrypted) meta.push('AES-128');
-    if (t.output_size) meta.push(`成品 ${formatBytes(t.output_size)}`);
+    // 一行摘要：只留「看进度 / 看结果」必须的 2~4 项，其余信息靠悬停看全量
+    const bits = [];
+    if (isDone) {
+      if (total > 0) bits.push(`${total} 片`);
+      if (t.output_size) bits.push(formatBytes(t.output_size));
+      if (t.duration_secs) bits.push(formatDuration(t.duration_secs));
+      if (t.encrypted) bits.push('AES-128');
+    } else {
+      bits.push(total > 0 ? `分片 ${done}/${total}` : '分片解析中');
+      if (merging) bits.push('正在拼接为 MP4');
+      else if (st === 'running') bits.push(formatSpeed(t.speed_bps));
+      if (t.downloaded_bytes) bits.push(`已下载 ${formatBytes(t.downloaded_bytes)}`);
+      if (t.duration_secs) bits.push(`时长 ${formatDuration(t.duration_secs)}`);
+    }
+    const pctText = merging ? '拼接中' : (total > 0 ? `${pct}%` : '解析中');
+    const metaTitle = bits.join(' · ') + (t.error ? '\n' + t.error : '');
 
     return `
-      <div class="vps-task-item" data-task-id="${escapeHtml(t.id || '')}">
+      <div class="vps-task-item vps-task-${escapeHtml(st || 'queued')}" data-task-id="${escapeHtml(t.id || '')}">
         <div class="vps-task-top">
           <span class="vps-task-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-          <span class="vps-state vps-state-${escapeHtml(st || 'queued')}">${escapeHtml(vpsStateLabel(st))}</span>
+          <span class="vps-state vps-state-${escapeHtml(merging ? 'running' : (st || 'queued'))}">${escapeHtml(merging ? '合并中' : vpsStateLabel(st))}</span>
         </div>
-        <div class="vps-progress-bg">
-          <div class="vps-progress-fill${indeterminate ? ' indeterminate' : ''}"
-               style="width: ${indeterminate ? 40 : pct}%;"></div>
+        ${isDone ? '' : `
+        <div class="vps-task-bar">
+          <div class="vps-progress-bg">
+            <div class="vps-progress-fill${(indeterminate || merging) ? ' indeterminate' : ''}"
+                 style="width: ${merging ? 100 : (indeterminate ? 40 : pct)}%;"></div>
+          </div>
+          <span class="vps-task-pct">${escapeHtml(pctText)}</span>
+        </div>`}
+        <div class="vps-task-foot">
+          <span class="vps-task-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(bits.join(' · ') || '—')}</span>
+          <div class="vps-task-actions">
+            ${canCancel ? '<button class="btn btn-sm btn-outline vps-btn-cancel">取消</button>' : ''}
+            ${canRetry ? '<button class="btn btn-sm btn-outline vps-btn-retry">重试</button>' : ''}
+            ${canDelete ? '<button class="btn-text vps-btn-delete" title="回收服务端分片暂存与任务记录，云端已归档的文件不受影响">删除</button>' : ''}
+          </div>
         </div>
-        <div class="vps-task-meta">
-          ${meta.map(m => `<span>${escapeHtml(m)}</span>`).join('')}
-        </div>
-        ${t.error ? `<div class="vps-task-error">${escapeHtml(t.error)}</div>` : ''}
-        <div class="vps-task-actions">
-          ${canCancel ? '<button class="btn btn-sm btn-outline vps-btn-cancel">取消</button>' : ''}
-          ${canRetry ? '<button class="btn btn-sm btn-outline vps-btn-retry">重试</button>' : ''}
-        </div>
+        ${t.error ? `<div class="vps-task-error" title="点击展开 / 收起完整错误">${escapeHtml(t.error)}</div>` : ''}
       </div>`;
   }).join('');
 
@@ -2145,6 +2612,29 @@ function renderVpsTasks() {
         });
       });
     }
+    const delBtn = row.querySelector('.vps-btn-delete');
+    if (delBtn) {
+      delBtn.addEventListener('click', () => {
+        uiConfirm('删除该任务？会回收服务端的分片暂存目录与任务记录，云端已归档的文件不受影响。',
+          { title: '删除任务', okText: '删除' }).then((ok) => {
+          if (!ok) return;
+          delBtn.disabled = true;
+          vpsSend('VPS_DELETE', { taskId }).then((res) => {
+            delBtn.disabled = false;
+            if (!res.success) {
+              uiToast('删除失败：' + ((res.error || '未知错误') + vpsErrorHint(res)), 'error');
+            } else {
+              const freed = Number(res.freed) || 0;
+              uiToast('已删除' + (freed > 0 ? '，释放 ' + formatBytes(freed) : ''), 'success');
+            }
+            fetchVpsTasks(true);
+          });
+        });
+      });
+    }
+    // 错误默认两行截断，点一下看全文（轮询重渲染会收起，属预期）
+    const errEl = row.querySelector('.vps-task-error');
+    if (errEl) errEl.addEventListener('click', () => errEl.classList.toggle('expanded'));
   });
 }
 
@@ -2249,7 +2739,13 @@ function initBatchEvents() {
   state.batchResults = state.batchResults || [];
   const $ = (id) => document.getElementById(id);
 
-  $('btnToggleBatch').addEventListener('click', () => {
+  // 批量采集折叠头（原 btnToggleBatch 按钮已改为 disclosure 头，保留隐藏按钮兼容旧代码）
+  const batchHead = document.getElementById('batchToggleHead');
+  if (batchHead) {
+    batchHead.addEventListener('click', () => toggleDisclosure('batchToggleHead', 'batchPanel', 'batchChevron'));
+  }
+  const legacyBatchBtn = $('btnToggleBatch');
+  if (legacyBatchBtn) legacyBatchBtn.addEventListener('click', () => {
     const p = $('batchPanel');
     p.style.display = p.style.display === 'none' ? 'block' : 'none';
   });
@@ -2617,7 +3113,7 @@ async function queueBatchDownloads() {
       };
       const handler = (msg) => {
         if (msg.type === 'DOWNLOAD_PROGRESS' && msg.taskId === itemId &&
-            ['completed', 'error', 'aborted'].includes(msg.status)) {
+            ['completed', 'partial', 'error', 'aborted'].includes(msg.status)) {
           finish();
         }
       };

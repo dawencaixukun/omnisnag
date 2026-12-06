@@ -1,6 +1,7 @@
 // test-verify.js
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 
 const manifestPath = path.join(__dirname, 'extension', 'manifest.json');
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -14,7 +15,9 @@ const filesToCheck = [
   manifest.background.service_worker,
   manifest.side_panel.default_path,
   ...manifest.content_scripts.flatMap(c => c.js),
-  ...Object.values(manifest.icons)
+  ...Object.values(manifest.icons),
+  'offscreen/offscreen.js',
+  'lib/mux.min.js'
 ];
 
 let allGood = true;
@@ -28,14 +31,28 @@ for (const f of filesToCheck) {
   }
 }
 
-// Check offscreen
+// Check offscreen HTML (not referenced directly by manifest, only by chrome.offscreen.createDocument)
 const offscreenHtml = path.join(__dirname, 'extension', 'offscreen', 'offscreen.html');
-const offscreenJs = path.join(__dirname, 'extension', 'offscreen', 'offscreen.js');
-const muxJs = path.join(__dirname, 'extension', 'lib', 'mux.min.js');
+if (!fs.existsSync(offscreenHtml)) {
+  console.error('  ❌ Missing offscreen HTML:', offscreenHtml);
+  allGood = false;
+} else {
+  console.log('  ✓ Verified: offscreen/offscreen.html');
+}
 
-console.log('  ✓ Offscreen HTML exists:', fs.existsSync(offscreenHtml));
-console.log('  ✓ Offscreen JS exists:', fs.existsSync(offscreenJs));
-console.log('  ✓ Mux.js exists:', fs.existsSync(muxJs));
+// Parse every extension JS file: catches syntax errors that `node --check` catches,
+// without executing any extension code.
+const jsFiles = filesToCheck.filter((f) => f.endsWith('.js'));
+for (const f of jsFiles) {
+  const full = path.join(__dirname, 'extension', f);
+  try {
+    new vm.Script(fs.readFileSync(full, 'utf8'), { filename: full });
+    console.log('  ✓ Syntax:', f);
+  } catch (err) {
+    console.error('  ❌ Syntax error:', f, err.message);
+    allGood = false;
+  }
+}
 
 if (!allGood) {
   process.exit(1);

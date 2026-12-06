@@ -2,6 +2,71 @@
 
 All notable changes to OmniSnag are documented here.
 
+## [1.8.1] — 面板轻量化与稳定性修复
+
+- Toolbar click now opens a **non-blocking overlay window** instead of a
+  full-height drawer with a modal backdrop. The page keeps its width,
+  scrollbar and click targets; you can pick a variant while the video plays.
+- **Resizable**: drag the left edge 300–760 px; width persists in
+  `storage.local.panelWidth` and is restored on every page.
+- **Compact mode**: one click collapses the panel to the sniff list only
+  (header blurb and batch collector hidden), height drops to 66 vh.
+- **Peek / edge-hide**: when closed with peek enabled the panel parks at 8 px
+  at the right edge and slides out on hover.
+- **Badge on the FAB**: current-page media count shows without opening the panel.
+- **FAB gives way**: when the panel opens the button moves left of the panel
+  edge instead of floating on top of the content.
+- `Alt+S` toggles the panel; embedded layout compresses header/nav so a
+  420 px wide panel is all list, not chrome.
+
+### 稳定性修复
+
+- **Restored the dead MAIN-world sniffing path**: added `content-scripts/detected-bridge.js`
+  to relay `__OMNI_SNAG_DETECTED__` CustomEvents from the MAIN world to the service worker
+  (`MEDIA_DETECTED`). Since 30ad64e the hook fired into the void and only webRequest sniffing worked.
+- **No more false-success downloads**: exhausted segment retries are tracked, reported as
+  `partial`, and saved with a `.partial.mp4` suffix instead of a bogus `completed / 100%`.
+- **Per-task DNR header rules**: session rules are now grouped by owner (`taskId` / `preview`),
+  so concurrent downloads no longer delete each other's Referer/Cookie injections.
+- **Fetch timeout actually works**: the internal AbortController is linked with the caller's
+  cancellation signal instead of being silently overridden.
+- **Per-host rate limiting**: the global gate that serialized all requests to ~1 req/s is now
+  scoped per host, restoring real concurrency across CDNs while keeping per-site throttling.
+- **Storage failures are visible**: quota/persistence errors are throttled and surfaced in the
+  side panel; `unlimitedStorage` added, unused `cookies`/`downloads` permissions removed.
+- **Offscreen lifecycle fixes**: `hasOffscreenDocument(path)` honours its path argument;
+  merge downloads install DNR rules inside the try block; CANCEL only aborts the requested task.
+- **HLS playlist coverage**: `EXT-X-BYTERANGE` segments (including omitted offsets) now send
+  matching `Range` requests, and `EXT-X-DISCONTINUITY` / `EXT-X-ENDLIST` / `EXT-X-MAP` byte-ranges
+  are parsed instead of being silently ignored.
+- **Blob-backed segment storage**: downloaded segments are wrapped in `Blob` objects and the
+  mux.js transmuxer reads them one at a time, dropping peak JS-heap usage from "all segments +
+  output" to "one segment + output". fMP4 parts are concatenated as Blobs without a full copy.
+- **Preferred quality for Master Playlists**: a new setting chooses highest / 2160p / 1080p /
+  720p / 480p / lowest; if the requested tier is absent it falls back to the nearest lower one.
+- **VPS HTTP guard**: public server addresses must use `https://`; plain `http://` is still
+  accepted for localhost / private-network hosts so LAN deployments keep working.
+- **Legacy message names cleaned up**: `TOGGLE_LINKS_POPUP` / `CLOSE_LINKS_POPUP` are now
+  `TOGGLE_OVERLAY_PANEL` / `CLOSE_OVERLAY_PANEL` across the service worker, FAB and panel.
+
+### 界面
+
+- **Settings page rebuilt as a three-layer page**: download essentials first
+  (VPS on/off, preferred quality, and a Stable / Balanced / Fast speed preset),
+  a collapsed blacklist summary, a collapsible VPS connection block and a
+  "supported scope" note. Advanced knobs (concurrency / retries / per-host
+  interval) hide behind one disclosure; a sticky footer shows saved vs. dirty
+  state, and **restore defaults** resets those numbers plus VPS config without
+  touching sniff history or the blacklist.
+- **Sniff list decluttered**: one card per media, two lines by default, with
+  URL/tags and folded segments behind a detail toggle; secondary actions
+  (merge TS, copy group URL, CLI command, direct link) move into a "⋯" menu,
+  and the batch collector collapses into a single header row.
+- **VPS task cards redesigned**: per-state colour bar, two-line title, progress
+  bar with an explicit percentage, one summary line (segments · speed · size ·
+  duration) with actions on the right, click-to-expand error text, and a
+  scrolling list capped at 46 vh so the media list stays reachable.
+
 ## [1.8.0] — Rebrand & public release
 
 - **Rebrand**: OmniSniffer → **OmniSnag** (manifest, UI, tooltips, console logs,

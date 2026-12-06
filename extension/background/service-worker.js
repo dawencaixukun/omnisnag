@@ -12,6 +12,19 @@ const requestHeadersCache = new Map();
 // Memory guard: cap sniffed items per tab (TS fragments from long videos accumulate unbounded otherwise)
 const MAX_ITEMS_PER_TAB = 300;
 
+// 存储写入失败不能静默：配额超限/持久化失败时用户必须知道，否则表现为「历史忽然不涨了」
+let lastStorageErrorAt = 0;
+function reportStorageError(area, err) {
+  const now = Date.now();
+  if (now - lastStorageErrorAt < 30000) return;   // 30 秒内只提示一次，避免刷屏
+  lastStorageErrorAt = now;
+  const msg = (err && err.message) || String(err || '');
+  console.warn('[OmniSnag] storage write failed (' + area + '):', msg);
+  try {
+    chrome.runtime.sendMessage({ target: 'sidepanel', type: 'STORAGE_ERROR', area, error: msg }).catch(() => {});
+  } catch (e) {}
+}
+
 // Throttled UI broadcast timers per tab (prevents hundreds of full re-renders while a video streams)
 const broadcastTimers = new Map();
 
@@ -21,8 +34,49 @@ const broadcastTimers = new Map();
 // 在请求出网前注入。规则是会话级的，用完必须撤下，且 urlFilter 只限定到媒体所在目录，
 // 避免污染同站其它请求。
 const HEADER_RULE_ID_BASE = 9200;
+// 规则按 owner 分组：下载任务用 taskId，预览用 'preview'。
+// 旧实现是「全局单集合 + 每次安装前清空全部」，两个任务并发时会互相删掉对方的凭据注入，
+// 先结束的任务还会把仍在跑的规则一起撤掉 —— 表现为下载中途 403。这里改为按 owner 隔离。
 let headerRuleSeq = 0;
-let headerRuleIds = new Set();
+const headerRuleFreeIds = [];              // 已释放的规则 ID，复用以避免长会话耗尽配额
+const headerRuleOwners = new Map();        // owner -> Set<ruleId>
+const DNR_OWNERS_KEY = 'dnrHeaderRuleOwners';
+
+// SW 被系统回收后内存 Map 会丢，但会话级 DNR 规则仍在；把 owner→ids 落到 storage.session，
+// 新 SW 起来先恢复映射，任务结束时才能精确撤掉自己的规则，不会留下永久注入。
+const dnrOwnersReady = (async () => {
+  try {
+    const got = await chrome.storage.session.get(DNR_OWNERS_KEY);
+    const saved = got && got[DNR_OWNERS_KEY];
+    if (Array.isArray(saved)) {
+      for (const entry of saved) {
+        if (Array.isArray(entry) && entry[0] != null && Array.isArray(entry[1])) {
+          headerRuleOwners.set(String(entry[0]), new Set(entry[1]));
+        }
+      }
+    }
+  } catch (e) {}
+})();
+
+let dnrPersistChain = Promise.resolve();
+function persistHeaderRuleOwners() {
+  dnrPersistChain = dnrPersistChain.then(async () => {
+    const data = Array.from(headerRuleOwners.entries()).map(([owner, ids]) => [owner, Array.from(ids)]);
+    await chrome.storage.session.set({ [DNR_OWNERS_KEY]: data });
+  }).catch(() => {});
+  return dnrPersistChain;
+}
+
+function allocateHeaderRuleId() {
+  if (headerRuleFreeIds.length) return headerRuleFreeIds.pop();
+  return HEADER_RULE_ID_BASE + (headerRuleSeq++);
+}
+
+function releaseHeaderRuleIds(ids) {
+  for (const id of ids) {
+    if (headerRuleFreeIds.length < 4096) headerRuleFreeIds.push(id);
+  }
+}
 
 // 只注入浏览器真发过的头，不伪造
 function headerRuleRequestHeaders(item) {
@@ -45,35 +99,59 @@ function headerRuleUrlFilter(url) {
   }
 }
 
-// 装规则前先撤掉上一批（同一时刻只需要一组有效规则，避免多站点互相污染）
-async function clearPreviewRules() {
-  if (!headerRuleIds.size) return;
-  const ids = Array.from(headerRuleIds);
-  headerRuleIds = new Set();
+// 只撤掉指定 owner 的规则；其它任务/预览的规则保持有效
+async function clearHeaderRulesFor(owner) {
+  await dnrOwnersReady;
+  const scope = String(owner || 'default');
+  const set = headerRuleOwners.get(scope);
+  if (!set || !set.size) { headerRuleOwners.delete(scope); return 0; }
+  const ids = Array.from(set);
+  headerRuleOwners.delete(scope);
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ids });
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[OmniSnag] 撤销 DNR 规则失败:', e && e.message);
+  }
+  releaseHeaderRuleIds(ids);
+  await persistHeaderRuleOwners();
+  return ids.length;
 }
 
-async function installHeaderRule(item) {
+// 仅供需要「全清」的维护场景（例如扩展启动时）使用
+async function clearAllHeaderRules() {
+  for (const owner of Array.from(headerRuleOwners.keys())) {
+    await clearHeaderRulesFor(owner);
+  }
+}
+
+async function installHeaderRule(item, owner) {
+  const scope = String(owner || 'default');
   if (!chrome.declarativeNetRequest || !chrome.declarativeNetRequest.updateSessionRules) return [];
-  await clearPreviewRules();
+  // 同一个 owner 重新安装 = 替换自己的旧规则，不影响其它 owner
+  await clearHeaderRulesFor(scope);
   const requestHeaders = headerRuleRequestHeaders(item);
   if (!requestHeaders.length) return [];
   const urlFilter = headerRuleUrlFilter(item.url);
   if (!urlFilter) return [];
 
-  const id = HEADER_RULE_ID_BASE + (headerRuleSeq++);
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [id],
-    addRules: [{
-      id,
-      priority: 1,
-      action: { type: 'modifyHeaders', requestHeaders },
-      condition: { urlFilter, resourceTypes: ['xmlhttprequest', 'media', 'other'] }
-    }]
-  });
-  headerRuleIds.add(id);
+  const id = allocateHeaderRuleId();
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [id],
+      addRules: [{
+        id,
+        priority: 1,
+        action: { type: 'modifyHeaders', requestHeaders },
+        condition: { urlFilter, resourceTypes: ['xmlhttprequest', 'media', 'other'] }
+      }]
+    });
+  } catch (e) {
+    releaseHeaderRuleIds([id]);
+    throw e;
+  }
+  if (!headerRuleOwners.has(scope)) headerRuleOwners.set(scope, new Set());
+  headerRuleOwners.get(scope).add(id);
+  await persistHeaderRuleOwners();
   return requestHeaders.map(r => r.header);
 }
 
@@ -120,7 +198,7 @@ function persistSniffListNow() {
         .filter(([, v]) => v && Array.isArray(v.items) && now - (v.at || 0) <= SNIFF_LIST_TTL_MS)
         .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
         .slice(0, SNIFF_LIST_MAX_PAGES);
-      chrome.storage.local.set({ [SNIFF_LIST_KEY]: Object.fromEntries(entries) }).catch(() => {});
+      chrome.storage.local.set({ [SNIFF_LIST_KEY]: Object.fromEntries(entries) }).catch((e) => reportStorageError('sniffListCache', e));
     });
   } catch (e) {}
 }
@@ -132,7 +210,7 @@ function dropSniffSnapshotFor(pageUrl) {
     const store = (res && res[SNIFF_LIST_KEY]) || null;
     if (!store || !store[pageUrl]) return;
     delete store[pageUrl];
-    chrome.storage.local.set({ [SNIFF_LIST_KEY]: store }).catch(() => {});
+    chrome.storage.local.set({ [SNIFF_LIST_KEY]: store }).catch((e) => reportStorageError('sniffListCache', e));
   });
 }
 
@@ -194,11 +272,11 @@ chrome.action.onClicked.addListener(async (tab) => {
   if (tabId == null) return fallbackToSidePanel();
 
   try {
-    await chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_LINKS_POPUP' });
+    await chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_OVERLAY_PANEL' });
   } catch (err) {
     try {
       await chrome.scripting.executeScript({ target: { tabId }, files: ['content-scripts/fab-ui.js'] });
-      await chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_LINKS_POPUP' });
+      await chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_OVERLAY_PANEL' });
     } catch (err2) {
       fallbackToSidePanel();
     }
@@ -331,7 +409,7 @@ function persistHistory() {
   if (historyPersistTimer) return;
   historyPersistTimer = setTimeout(() => {
     historyPersistTimer = null;
-    chrome.storage.local.set({ sniffHistory: historyStore }).catch(() => {});
+    chrome.storage.local.set({ sniffHistory: historyStore }).catch((e) => reportStorageError('sniffHistory', e));
   }, 800);
 }
 
@@ -1000,17 +1078,30 @@ async function ensureOffscreenDocument() {
     url: path,
     reasons: ['BLOBS'],
     justification: 'In-browser m3u8 parsing, parallel slice downloading, and MP4 transmuxing.'
+  }).finally(() => {
+    // 创建失败也必须复位，否则后续所有 ensure 调用都会 await 同一个 rejected promise
+    creatingOffscreenPromise = null;
   });
 
   await creatingOffscreenPromise;
-  creatingOffscreenPromise = null;
 }
 
 async function hasOffscreenDocument(path) {
-  if (!chrome.offscreen || !chrome.offscreen.hasDocument) {
-    return false;
+  if (!chrome.offscreen) return false;
+  // 优先按文档 URL 精确判断：同一个扩展可能同时存在多个 offscreen 文档，
+  // 旧的 hasDocument() 无参重载只能回答「有没有」，不看路径。
+  if (chrome.runtime.getContexts) {
+    try {
+      const url = chrome.runtime.getURL(path);
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+        documentUrls: [url]
+      });
+      return contexts.length > 0;
+    } catch (e) {}
   }
-  return await chrome.offscreen.hasDocument();
+  if (chrome.offscreen.hasDocument) return await chrome.offscreen.hasDocument();
+  return false;
 }
 
 // Handle tab removal
@@ -1069,6 +1160,7 @@ const VPS_DEFAULTS = {
   token: '',
   timeout: 20000,
   autoPush: false,
+  remoteDir: '',
   pollMs: 2000   // 任务看板轮询间隔（仅在 queued/running 时轮询）
 };
 
@@ -1083,12 +1175,30 @@ async function getVpsConfig() {
   }
 }
 
+// 本地/内网主机判定：这些地址走 http 属于预期用法，公网地址则必须 https
+function vpsIsLocalHostname(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '::1' || h === '0.0.0.0') return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.internal')) return true;
+  // 单标签主机名（如 nas:8000 / vps:8080）只可能由内网 DNS 解析
+  if (!h.includes('.') && !/^\d+$/.test(h)) return true;
+  return false;
+}
+
 // 规整服务器地址：校验协议，并容忍用户把端点路径一起粘进来
 function vpsNormalizeBase(raw) {
   const base = String(raw || '').trim().replace(/\/+$/, '');
   if (!base) throw new Error('未配置服务器地址（设置 → VPS 远程下载推送）');
   if (!/^https?:\/\//i.test(base)) {
     throw new Error('服务器地址必须以 http:// 或 https:// 开头（当前：' + base + '）');
+  }
+  let parsed;
+  try { parsed = new URL(base); } catch (e) { throw new Error('服务器地址格式不合法：' + base); }
+  if (parsed.protocol === 'http:' && !vpsIsLocalHostname(parsed.hostname)) {
+    throw new Error('出于安全考虑，公网服务器必须使用 https://（http:// 会明文传输 Token）。本地/内网地址仍可用 http://。');
   }
   return base.replace(/\/api\/ext\/m3u8.*$/i, '');
 }
@@ -1208,10 +1318,21 @@ function vpsResolve(cfg, item) {
   });
 }
 
+// 归档目标目录（remote_dir）：/ 开头、不含 .. 的具体子目录；留空走服务端默认目录
+function vpsPayloadDir(item, cfg) {
+  const raw = (item && item.remoteDir) || (cfg && cfg.remoteDir) || '';
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.charAt(0) !== '/' || s.indexOf('..') >= 0) return '';
+  return s.replace(/\/+$/, '') || '/';
+}
+
 function vpsSubmit(cfg, item) {
   const body = { url: item.url, headers: vpsPayloadHeaders(item) };
   const title = item.title || item.pageTitle || '';
   if (title) body.title = title;
+  const dir = vpsPayloadDir(item, cfg);
+  if (dir) body.remote_dir = dir;
   return vpsApi(cfg, '/submit', { method: 'POST', body });
 }
 
@@ -1226,6 +1347,16 @@ function vpsCancel(cfg, taskId) {
 
 function vpsRetry(cfg, taskId) {
   return vpsApi(cfg, '/retry', { method: 'POST', body: { task_id: taskId } });
+}
+
+// 删除终态任务：回收服务端分片暂存与任务记录（云端已归档的文件不受影响）
+function vpsDelete(cfg, taskId) {
+  return vpsApi(cfg, '/delete', { method: 'POST', body: { task_id: taskId } });
+}
+
+// 归档目录浏览：给用户挑 remote_dir
+function vpsDirs(cfg, path) {
+  return vpsApi(cfg, '/dirs?path=' + encodeURIComponent(String(path || '/')), { method: 'GET' });
 }
 
 
@@ -1308,20 +1439,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   // 安装/撤下「防盗链头注入」规则。三处调用：
-  //   PREVIEW_RULES ← 侧边栏预览弹窗
-  //   DNR_INSTALL   ← 离屏文档的下载流程（离屏只能访问 chrome.runtime，规则必须由后台装）
-  //   DNR_CLEAR     ← 任务结束/关闭弹窗
+  //   PREVIEW_RULES ← 侧边栏预览弹窗（owner = 'preview'）
+  //   DNR_INSTALL   ← 离屏文档的下载流程（owner = taskId）
+  //   DNR_CLEAR     ← 任务结束/关闭弹窗（只清自己的 owner）
   // 侧边栏与离屏都是扩展页面，直接把受保护直链塞进 <video> / fetch 会 403
   // （预览实测 code=4 DEMUXER_ERROR_COULD_NOT_PARSE），只能靠会话级 DNR 规则注入 Referer/Cookie。
   if (message.type === 'PREVIEW_RULES' || message.type === 'DNR_INSTALL' || message.type === 'DNR_CLEAR') {
     (async () => {
       try {
+        const owner = String(
+          message.owner ||
+          (message.type === 'PREVIEW_RULES' ? 'preview'
+            : (message.mediaItem && message.mediaItem.id) || 'default')
+        );
         if (message.type === 'DNR_CLEAR' || message.action === 'clear') {
-          await clearPreviewRules();
-          sendResponse({ success: true, cleared: true });
+          const cleared = await clearHeaderRulesFor(owner);
+          sendResponse({ success: true, cleared: true, count: cleared });
           return;
         }
-        const injected = await installHeaderRule(message.mediaItem || {});
+        const injected = await installHeaderRule(message.mediaItem || {}, owner);
         sendResponse({ success: true, injected });
       } catch (e) {
         sendResponse({ success: false, error: e && e.message });
@@ -1340,7 +1476,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     // 立即落盘（不走 800ms 防抖），避免 SW 在防抖窗口内被回收导致清空丢失
     if (historyPersistTimer) { clearTimeout(historyPersistTimer); historyPersistTimer = null; }
-    chrome.storage.local.set({ sniffHistory: historyStore }).catch(() => {});
+    chrome.storage.local.set({ sniffHistory: historyStore }).catch((e) => reportStorageError('sniffHistory', e));
     sendResponse({ success: true, domains: Object.keys(historyStore) });
     return true;
   }
@@ -1475,6 +1611,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             errorKind: r.errorKind || '',
             active: (r.data && r.data.active) || 0,
             tasks: (r.data && r.data.tasks) || []
+          });
+          return;
+        }
+
+        if (message.type === 'VPS_DELETE') {
+          const taskId = message.taskId;
+          if (!taskId) { sendResponse({ success: false, error: '缺少 task_id' }); return; }
+          const r = await vpsDelete(cfg, taskId);
+          sendResponse({
+            success: r.ok,
+            error: r.error || '',
+            errorKind: r.errorKind || '',
+            message: (r.data && r.data.message) || '',
+            freed: (r.data && r.data.freed) || 0
+          });
+          return;
+        }
+
+        if (message.type === 'VPS_DIRS') {
+          const r = await vpsDirs(cfg, message.path || '/');
+          sendResponse({
+            success: r.ok,
+            error: r.error || '',
+            errorKind: r.errorKind || '',
+            path: (r.data && r.data.path) || message.path || '/',
+            dirs: (r.data && r.data.dirs) || []
           });
           return;
         }
