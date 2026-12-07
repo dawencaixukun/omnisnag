@@ -2,6 +2,26 @@
 
 All notable changes to OmniSnag are documented here.
 
+## [1.8.2] — 推送命名与浮窗定位
+
+### 界面
+
+- **Custom save name for VPS pushes**: the push button now asks for a filename
+  first (pre-filled from the page title, editable, Enter confirms). The field
+  wraps long names onto multiple lines instead of scrolling sideways, and
+  ignores Enter while an IME composition is active. Names are stripped of
+  characters that are illegal on Windows/Linux, generic titles
+  ("… 视频在线观看") get a timestamp suffix, and duplicates within one batch are
+  numbered, so the server no longer fails on colliding or malformed filenames.
+- **Header action buttons stay on one row**: `.header-actions` now declares an
+  explicit horizontal flex layout, so in the narrow side panel the compact /
+  refresh / close buttons no longer stack vertically.
+- **Floating panel follows the FAB**: the in-page panel is no longer pinned to the
+  right edge at full height. It now opens as a rounded card anchored to the
+  floating button — right of it when there is room, then left / below / above,
+  clamped into the viewport — keeping a 10 px gap and never drifting away from
+  the button. The button itself stays put and doubles as the close control.
+
 ## [1.8.1] — 面板轻量化与稳定性修复
 
 - Toolbar click now opens a **non-blocking overlay window** instead of a

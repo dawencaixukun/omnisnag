@@ -1,14 +1,17 @@
 /**
  * fab-ui.js — 悬浮圆钮 + 页内浮窗面板（ISOLATED world）
  *
- * 面板轻量化（v1.8.1）：
+ * 页内浮窗（v1.8.2：跟随圆钮定位）：
  *  - 浮层 overlay（position:fixed）：打开时网页宽度、滚动条、布局全不变，不触发 reflow
  *  - 默认无遮罩：可以一边播放一边挑清晰度，不压暗页面、不吞页面点击
  *  - 左缘 7px 热区可拖拽调宽（300–760px），宽度写 storage，下次沿用
  *  - 三态：关闭 / 贴边（露 8px，hover 自动展开）/ 打开
+ *  - 打开位置跟随圆钮：右 → 左 → 下 → 上择优，间距 10px，四周留白 12px，绝不飘到屏幕另一端
  *  - 紧凑模式：只留嗅探列表，隐藏批量采集与说明区
  *  - 圆钮角标：不打开面板也能看到当前页抓到几条
- *  - 打开面板时圆钮自动让位到面板左侧，永不压住内容
+ *  - 面板不再贴死右边：以圆钮为锚点在旁边展开（右侧→左侧→下方→上方），
+ *    哪边放得下就往哪边长；四周都不够时选空间最大的一边并夹进视口，
+ *    与圆钮始终只隔 GAP，圆钮原地不动兼作关闭按钮
  *  - 关闭通道：圆钮二次点击 / Esc / Alt+S / iframe 内关闭按钮 / 贴边隐藏
  */
 (() => {
@@ -20,6 +23,8 @@
   const MAX_W = 760;
   const FAB_SIZE = 42;
   const EDGE = 16;
+  const GAP = 10;        // 面板与圆钮之间的呼吸距离
+  const MARGIN = 12;     // 面板与视口边缘的最小留白
   const Z_FAB = 2147483647;
   const Z_POPUP = 2147483640;
 
@@ -72,17 +77,67 @@
     fabBtn.style.top = p.top + 'px';
   }
 
-  // 打开面板时，若圆钮落在面板覆盖区，临时让位到面板左侧（不改用户保存的位置）
-  function positionFabForOpen() {
-    if (!fabBtn) return;
+  function fabRect() {
     const p = clampPos(pos || defaultPos());
-    const panelLeft = window.innerWidth - currentWidth();
-    if (p.left + FAB_SIZE > panelLeft) {
-      fabBtn.style.left = Math.max(EDGE, panelLeft - FAB_SIZE - 8) + 'px';
-      fabBtn.style.top = Math.max(EDGE, p.top) + 'px';
-    } else {
-      applyPos();
-    }
+    return { left: p.left, top: p.top, right: p.left + FAB_SIZE, bottom: p.top + FAB_SIZE };
+  }
+
+  // 面板尺寸：宽度沿用用户拖拽结果，高度按视口给足但不铺满，四周留 MARGIN
+  function panelMetrics() {
+    const iw = window.innerWidth;
+    const ih = window.innerHeight;
+    const w = Math.min(currentWidth(), Math.max(MIN_W, iw - MARGIN * 2));
+    const want = compact ? Math.min(ih * 0.56, 520) : Math.min(ih * 0.72, 660);
+    const h = Math.min(want, Math.max(240, ih - MARGIN * 2));
+    return { w: w, h: h };
+  }
+
+  // 以圆钮为锚点：优先右侧 → 左侧 → 下方 → 上方，哪边放得下整块就放哪边；
+  // 都放不下时选空间最大的一边，再把面板夹进视口，保证整块可见。
+  // 无论怎么夹，都紧贴圆钮（间隔 GAP），不会飘到屏幕另一头。
+  function placePopup() {
+    if (!popupWrap) return null;
+    const m = panelMetrics();
+    const f = fabRect();
+    const iw = window.innerWidth;
+    const ih = window.innerHeight;
+    const space = {
+      right: iw - MARGIN - (f.right + GAP),
+      left: (f.left - GAP) - MARGIN,
+      bottom: ih - MARGIN - (f.bottom + GAP),
+      top: (f.top - GAP) - MARGIN
+    };
+    let side;
+    if (space.right >= m.w) side = 'right';
+    else if (space.left >= m.w) side = 'left';
+    else if (space.bottom >= m.h) side = 'bottom';
+    else if (space.top >= m.h) side = 'top';
+    else side = Object.keys(space).sort((a, b) => space[b] - space[a])[0];
+
+    let left = side === 'right' ? f.right + GAP
+      : side === 'left' ? f.left - GAP - m.w
+      : f.left;
+    let top = side === 'bottom' ? f.bottom + GAP
+      : side === 'top' ? f.top - GAP - m.h
+      : f.top;
+
+    left = Math.min(Math.max(MARGIN, left), Math.max(MARGIN, iw - MARGIN - m.w));
+    top = Math.min(Math.max(MARGIN, top), Math.max(MARGIN, ih - MARGIN - m.h));
+
+    popupWrap.style.width = m.w + 'px';
+    popupWrap.style.height = m.h + 'px';
+    popupWrap.style.left = left + 'px';
+    popupWrap.style.top = top + 'px';
+    // 展开动画从贴近圆钮的那个角开始，视觉上像从按钮里长出来
+    const originX = side === 'left' ? 'right' : side === 'right' ? 'left' : 'center';
+    const originY = side === 'top' ? 'bottom' : side === 'bottom' ? 'top' : 'center';
+    popupWrap.style.transformOrigin = originX + ' ' + originY;
+
+    // 贴边收起时朝离视口更近的一侧缩，只露 8px
+    const slideRight = left + m.w / 2 > iw / 2;
+    popupWrap.style.setProperty('--peek-x', slideRight ? 'calc(100% - 8px)' : 'calc(-100% + 8px)');
+    popupWrap.classList.toggle('peek-left', !slideRight);
+    return side;
   }
 
   function scheduleSave() {
@@ -146,7 +201,7 @@
     shadow.appendChild(fabBtn);
     applyPos();
     mountRoot().appendChild(fabHost);
-    window.addEventListener('resize', () => { applyPos(); applyWidth(); });
+    window.addEventListener('resize', () => { applyPos(); placePopup(); });
     requestAnimationFrame(applyPos);
   }
 
@@ -191,8 +246,12 @@
       dragging = false;
       btn.classList.remove('dragging');
       try { btn.releasePointerCapture(e.pointerId); } catch (err) {}
-      if (moved) scheduleSave();
-      else toggle();
+      if (moved) {
+        scheduleSave();
+        if (isOpen) placePopup();   // 面板跟随圆钮新位置，始终保持贴身
+      } else {
+        toggle();
+      }
     };
     btn.addEventListener('pointerup', finish);
     btn.addEventListener('pointercancel', () => { dragging = false; btn.classList.remove('dragging'); });
@@ -206,30 +265,38 @@
     const shadow = popupHost.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `
+      /* 浮层卡片：位置与尺寸由 JS 按圆钮和视口算好，不再贴右边固定 */
       .wrap {
-        position: fixed; top: 0; right: 0;
-        height: 100vh; width: ${DEFAULT_W}px;
+        position: fixed; top: 0; left: 0;
+        width: ${DEFAULT_W}px; height: 620px;
         background: #0b1120;
-        border-left: 1px solid rgba(99, 102, 241, 0.35);
-        box-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
-        transform: translateX(105%);
-        transition: transform 0.2s ease-out, width 0.12s ease-out, height 0.18s ease-out;
+        border: 1px solid rgba(99, 102, 241, 0.35);
+        border-radius: 14px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+        transform: scale(0.94);
+        opacity: 0;
+        transform-origin: left top;   /* JS 按圆钮相对方向改写 */
+        transition: transform 0.18s ease-out, opacity 0.16s ease-out,
+                    width 0.12s ease-out, height 0.12s ease-out;
         pointer-events: none;
         display: flex;
+        overflow: hidden;
       }
-      .wrap.open { transform: translateX(0); pointer-events: auto; }
-      /* 贴边：只露 8px，hover 自动展开，随时能收走又随时能拿回来 */
+      .wrap.open { transform: none; opacity: 1; pointer-events: auto; }
+      /* 贴边收起：朝离视口更近的一侧缩，只露 8px，hover 自动展开 */
       .wrap.peek {
-        transform: translateX(calc(100% - 8px));
+        transform: translateX(var(--peek-x, calc(100% - 8px)));
+        opacity: 0.97;
         pointer-events: auto;
-        transition: transform 0.22s ease-out;
+        transition: transform 0.22s ease-out, opacity 0.2s ease-out;
       }
-      .wrap.peek:hover { transform: translateX(0); }
+      .wrap.peek:hover { transform: none; opacity: 1; }
       .wrap.peek::before {
         content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 8px;
         background: linear-gradient(180deg, #6366f1, #06b6d4); opacity: 0.9;
+        z-index: 6;
       }
-      .wrap.compact { height: min(66vh, 640px); }
+      .wrap.peek.peek-left::before { left: auto; right: 0; }
       iframe { width: 100%; height: 100%; border: none; display: block; background: #0b1120; }
       .grip {
         position: absolute; left: 0; top: 0; bottom: 0; width: 7px;
@@ -260,8 +327,7 @@
   }
 
   function applyWidth() {
-    if (!popupWrap) return;
-    popupWrap.style.width = currentWidth() + 'px';
+    placePopup();
   }
 
   function attachResize() {
@@ -271,8 +337,7 @@
     const move = (e) => {
       if (!resizing) return;
       width = clampW(startW + (startX - e.clientX));
-      applyWidth();
-      if (isOpen) positionFabForOpen();
+      placePopup();
     };
     const up = (e) => {
       if (!resizing) return;
@@ -310,6 +375,7 @@
   function syncCompactClass() {
     if (!popupWrap) return;
     popupWrap.classList.toggle('compact', compact);
+    placePopup();   // 紧凑/完整两态高度不同，重新算一次位置
     postToPanel({ __omniSnag: 'compact', on: compact });
   }
 
@@ -328,10 +394,10 @@
       ensureFab();
       ensurePopup();
       popupWrap.classList.remove('peek');
+      placePopup();   // 先落位再展开，动画从圆钮那一侧开始
       requestAnimationFrame(() => {
         popupWrap.classList.add('open');
-        applyWidth();
-        positionFabForOpen();
+        placePopup();
         // 每次打开都同步一次形态：面板内部可能因刷新/重建错过首条消息
         postToPanel({ __omniSnag: 'compact', on: compact });
       });

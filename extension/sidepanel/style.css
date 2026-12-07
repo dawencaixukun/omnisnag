@@ -51,6 +51,22 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;                /* 允许标题区收缩，把空间让给右侧按钮 */
+}
+
+.logo-text {
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* 头部按钮组：必须显式横向排。.icon-btn 是 display:flex（块级元素），
+   放进没有布局的普通 div 会各占一行，窄面板下就竖成一条。 */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: 8px;
 }
 
 .app-logo {
@@ -1463,6 +1479,35 @@ body.embedded .app-header {
 .ui-dialog-card.danger .ui-dialog-foot .btn-primary {
   background-color: var(--danger);
   color: #fff;
+}
+
+/* 命名弹窗：输入框 + 校验提示 */
+.ui-prompt-hint {
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+.ui-prompt-input {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 8px 10px;
+  resize: none;              /* 高度由 JS 自适应，避免手动拖拽破坏弹窗 */
+  min-height: 56px;
+  max-height: 132px;         /* 超出后内部滚动，弹窗本身不再变高 */
+  overflow-y: auto;
+  white-space: pre-wrap;     /* 长名称换行显示，不再横向滑动 */
+  word-break: break-all;
+  font-family: inherit;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.ui-prompt-error {
+  min-height: 14px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--danger);
 }
 
 /* ==================== 轻量提示条 ==================== */

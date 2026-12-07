@@ -1581,11 +1581,14 @@ function buildGroupCard(group) {
   if (cliBtn) cliBtn.addEventListener('click', () => openCliModal(isTsGroup ? item : item));
   const pushVpsBtn = card.querySelector('.btn-push-vps');
   if (pushVpsBtn) {
-    pushVpsBtn.addEventListener('click', () => {
+    pushVpsBtn.addEventListener('click', async () => {
+      // 先确认落盘文件名：服务端直接拿它当文件名，页面标题经常是套壳文案
+      const name = await askMediaName(item);
+      if (name == null) return;
       // 单条走「探测 → (master 弹清晰度选择 / media 弹摘要) → 提交」
       pushVpsBtn.disabled = true;
       pushVpsBtn.textContent = '探测中...';
-      probeThenSubmit(item, {}).finally(() => {
+      probeThenSubmit(Object.assign({}, item, { name }), {}).finally(() => {
         pushVpsBtn.disabled = false;
         pushVpsBtn.textContent = '推送下载';
       });
@@ -1987,6 +1990,145 @@ function uiToast(message, kind, ms) {
   }, life);
 }
 
+// ==================== VPS 落盘文件名：净化 / 默认值 / 命名弹窗 ====================
+// 服务端直接拿这个名称当文件名，所以必须同时满足 Windows 与 Linux 的命名规则：
+// 路径分隔符与保留字符统一换成空格、去掉首尾点号、限制长度。
+const NAME_ILLEGAL_CHARS = /[\\/:*?"<>|\u0000-\u001f\u007f]/g;
+const NAME_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+function sanitizeMediaName(raw) {
+  let s = String(raw == null ? '' : raw)
+    .replace(NAME_ILLEGAL_CHARS, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '');
+  if (NAME_RESERVED.test(s)) s = '_' + s;
+  if (s.length > 80) s = s.slice(0, 80).replace(/[.\s]+$/, '');
+  return s;
+}
+
+function nameTimestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes());
+}
+
+// 页面标题常是站点套壳文案（「XXX 视频在线观看」），同站多集时完全重名。
+// 这类过于笼统的直接补时间戳；其余沿用标题，用户仍可在弹窗里改。
+function defaultMediaName(item) {
+  const raw = (item && (item.name || item.title || item.pageTitle)) || '';
+  const s = sanitizeMediaName(raw, '');
+  if (!s) return 'video_' + nameTimestamp();
+  if (s.length <= 4 || /(在线观看|高清观看|免费观看|视频播放|视频在线)/.test(s)) {
+    return s.slice(0, 40) + '_' + nameTimestamp();
+  }
+  return s;
+}
+
+// 推送前的命名弹窗：返回最终名称，取消返回 null
+async function askMediaName(item) {
+  const value = await uiPrompt('这个名称会作为服务端保存的文件名。非法字符自动替换；同批重名自动加序号。', {
+    title: '推送下载 · 保存名称',
+    value: defaultMediaName(item),
+    okText: '推送',
+    validate: (v) => (sanitizeMediaName(v) ? '' : '名称不能为空')
+  });
+  if (value == null) return null;
+  return sanitizeMediaName(value);
+}
+
+// 面板内单行输入弹窗。返回 Promise<string|null>：确定给值，取消 / Esc / 点遮罩给 null
+function uiPrompt(message, opts) {
+  const o = opts || {};
+  const overlay = document.getElementById('uiPrompt');
+  if (!overlay) return Promise.resolve(null);
+
+  // 上一个还没结算就先按取消收尾，避免其 Promise 永久悬空
+  if (state._uiPromptResolve) {
+    const prev = state._uiPromptResolve;
+    state._uiPromptResolve = null;
+    try { prev(null); } catch (e) {}
+  }
+
+  const titleEl = document.getElementById('uiPromptTitle');
+  const hintEl = document.getElementById('uiPromptHint');
+  const input = document.getElementById('uiPromptInput');
+  const errEl = document.getElementById('uiPromptError');
+  const okBtn = document.getElementById('uiPromptOk');
+  const cancelBtn = document.getElementById('uiPromptCancel');
+
+  if (titleEl) titleEl.textContent = o.title || '命名';
+  if (hintEl) hintEl.textContent = String(message == null ? '' : message);
+  if (errEl) errEl.textContent = '';
+  if (okBtn) okBtn.textContent = o.okText || '确定';
+  if (cancelBtn) cancelBtn.textContent = o.cancelText || '取消';
+  if (input) {
+    input.value = o.value || '';
+    input.maxLength = o.maxLength || 120;
+  }
+  overlay.style.display = 'flex';
+
+  return new Promise((resolve) => {
+    // 名称往往很长：输入框随内容长高（上限由 CSS max-height 控制），
+    // 超过一行自动换行，不再靠横向滑动看后半段。
+    const autoSize = () => {
+      if (!input || input.tagName !== 'TEXTAREA') return;
+      input.style.height = 'auto';
+      input.style.height = Math.min(Math.max(input.scrollHeight, 56), 132) + 'px';
+    };
+    const onSize = () => {
+      if (errEl) errEl.textContent = '';
+      autoSize();
+    };
+    const done = (val) => {
+      state._uiPromptResolve = null;
+      overlay.style.display = 'none';
+      if (okBtn) okBtn.removeEventListener('click', onOk);
+      if (cancelBtn) cancelBtn.removeEventListener('click', onCancel);
+      if (input) {
+        input.removeEventListener('keydown', onKey);
+        input.removeEventListener('input', onSize);
+      }
+      overlay.removeEventListener('mousedown', onBackdrop);
+      resolve(val);
+    };
+    const onOk = () => {
+      const v = input ? input.value : '';
+      if (o.validate) {
+        const msg = o.validate(v);
+        if (msg) {
+          if (errEl) errEl.textContent = msg;
+          if (input) input.focus();
+          return;
+        }
+      }
+      done(v);
+    };
+    const onCancel = () => done(null);
+    const onKey = (e) => {
+      // 中文输入法组合过程中的 Enter 是选定候选词，不能当作提交
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); onOk(); }
+      else if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
+    };
+    const onBackdrop = (e) => { if (e.target === overlay) done(null); };
+
+    state._uiPromptResolve = resolve;
+    if (okBtn) okBtn.addEventListener('click', onOk);
+    if (cancelBtn) cancelBtn.addEventListener('click', onCancel);
+    if (input) {
+      input.addEventListener('keydown', onKey);
+      input.addEventListener('input', onSize);
+    }
+    overlay.addEventListener('mousedown', onBackdrop);
+    setTimeout(() => {
+      autoSize();
+      if (input) { try { input.focus(); input.select(); } catch (e) {} }
+    }, 0);
+  });
+}
+
 // 绑定弹窗按钮：确定/取消/遮罩点击/Esc 都可关闭
 function initUiDialog() {
   const overlay = document.getElementById('uiDialog');
@@ -2232,10 +2374,21 @@ async function pushToVps(items, opts) {
     return;
   }
   const valid = (items || []).filter(it => it && it.url &&
-    it.url !== '(未捕获)' && it.url !== '(未提取到)');
+    it.url !== '(未捕获)' && it.url !== '(未提取到)').map(it => Object.assign({}, it));
   if (!valid.length) {
     uiToast('没有可推送的有效链接', 'warn');
     return;
+  }
+
+  // 服务端拿名称当文件名：先净化，再对同批重名加序号，避免互相覆盖或直接失败
+  const usedNames = new Map();
+  for (const it of valid) {
+    let n = sanitizeMediaName(it.name || it.title || it.pageTitle || '', '') || defaultMediaName(it);
+    const key = n.toLowerCase();
+    const seen = usedNames.get(key) || 0;
+    usedNames.set(key, seen + 1);
+    if (seen > 0) n = n + ' (' + (seen + 1) + ')';
+    it.name = n;
   }
 
   // 先占坑再弹确认：确认框是 await，若把占坑放到之后，双击会绕过重入检查开两批

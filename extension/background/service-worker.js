@@ -1327,9 +1327,23 @@ function vpsPayloadDir(item, cfg) {
   return s.replace(/\/+$/, '') || '/';
 }
 
+// 服务端把 title 当落盘文件名：压掉路径分隔符与保留字符，避免
+// 「File name too long / Invalid argument」这类服务端写入失败。
+function sanitizeVpsFilename(raw) {
+  let s = String(raw == null ? '' : raw)
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '');
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(s)) s = '_' + s;
+  if (s.length > 80) s = s.slice(0, 80).replace(/[.\s]+$/, '');
+  return s;
+}
+
 function vpsSubmit(cfg, item) {
   const body = { url: item.url, headers: vpsPayloadHeaders(item) };
-  const title = item.title || item.pageTitle || '';
+  const title = sanitizeVpsFilename(item.name || item.title || item.pageTitle || '');
   if (title) body.title = title;
   const dir = vpsPayloadDir(item, cfg);
   if (dir) body.remote_dir = dir;

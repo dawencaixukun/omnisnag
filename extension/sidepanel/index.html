@@ -414,6 +414,25 @@
       </div>
     </div>
   </div>
+  <!-- MODAL: 命名输入（VPS 推送前自定义落盘文件名）-->
+  <div id="uiPrompt" class="ui-dialog-overlay" style="display: none;">
+    <div class="ui-dialog-card" role="dialog" aria-modal="true">
+      <div class="ui-dialog-head">
+        <span class="ui-dialog-icon">✏️</span>
+        <h3 class="ui-dialog-title" id="uiPromptTitle">保存名称</h3>
+      </div>
+      <div class="ui-dialog-body">
+        <div class="ui-prompt-hint" id="uiPromptHint"></div>
+        <textarea id="uiPromptInput" class="form-input ui-prompt-input" rows="2"
+                  maxlength="120" spellcheck="false" autocomplete="off"></textarea>
+        <div class="ui-prompt-error" id="uiPromptError"></div>
+      </div>
+      <div class="ui-dialog-foot">
+        <button id="uiPromptCancel" class="btn btn-sm btn-outline">取消</button>
+        <button id="uiPromptOk" class="btn btn-sm btn-primary">推送</button>
+      </div>
+    </div>
+  </div>
 
   <!-- 轻量提示条（不打断操作，自动消失）-->
   <div id="uiToastBox" class="ui-toast-box"></div>
