@@ -468,6 +468,43 @@ function initNavigation() {
       const d = e.data;
       if (d && typeof d === 'object' && d.__omniSnag === 'compact') applyCompact(d.on);
     });
+
+    // 页内浮窗模式：按住顶部标题栏可拖动整个浮窗（按钮等交互控件除外）
+    const appHeader = document.querySelector('.app-header');
+    if (appHeader) {
+      let headerDragging = false;
+      let hStartX = 0, hStartY = 0;   // screen 坐标：iframe 自身移动时局部坐标会抵消位移
+      const notifyHost = (payload) => {
+        try { window.parent.postMessage(payload, '*'); } catch (e) {}
+      };
+      appHeader.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        const t = e.target;
+        if (t && t.closest && t.closest('button, input, select, textarea, a')) return;
+        headerDragging = true;
+        hStartX = e.screenX; hStartY = e.screenY;
+        try { appHeader.setPointerCapture(e.pointerId); } catch (err) {}
+        document.body.classList.add('header-dragging');
+        notifyHost({ __omniSnag: 'panelDragStart' });
+        e.preventDefault();
+      });
+      appHeader.addEventListener('pointermove', (e) => {
+        if (!headerDragging) return;
+        // 必须用 screen 坐标：面板跟随拖动后 iframe 的 client 坐标随之变化，
+        // 用 clientX/Y 会导致位移互相抵消（拖起来一顿一顿）
+        notifyHost({ __omniSnag: 'panelDragMove', dx: e.screenX - hStartX, dy: e.screenY - hStartY });
+      });
+      const stopHeaderDrag = (e) => {
+        if (!headerDragging) return;
+        headerDragging = false;
+        try { appHeader.releasePointerCapture(e.pointerId); } catch (err) {}
+        document.body.classList.remove('header-dragging');
+        notifyHost({ __omniSnag: 'panelDragEnd' });
+      };
+      appHeader.addEventListener('pointerup', stopHeaderDrag);
+      appHeader.addEventListener('pointercancel', stopHeaderDrag);
+      appHeader.addEventListener('lostpointercapture', stopHeaderDrag);
+    }
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') requestClose();
     });

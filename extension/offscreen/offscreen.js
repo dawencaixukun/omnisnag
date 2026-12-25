@@ -759,6 +759,9 @@ function mp4PatchDurations(input, seconds) {
   const out = bytes;
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   const typeAt = (off) => String.fromCharCode(out[off + 4], out[off + 5], out[off + 6], out[off + 7]);
+  // mehd 的 fragment_duration 用 movie timescale（与 mvhd 一致）；
+  // 不能写死 90000，fMP4 初始化段的 mvhd timescale 可能不同。
+  let movieTimescale = 90000;
 
   function walk(off, end) {
     while (off < end - 8) {
@@ -771,6 +774,7 @@ function mp4PatchDurations(input, seconds) {
         if (typ === 'mvhd' || typ === 'mdhd') {
           if (ver === 0) { ts = view.getUint32(off + 20, false); durOff = off + 24; }
           else { ts = view.getUint32(off + 28, false); durOff = off + 32; }
+          if (typ === 'mvhd' && ts) movieTimescale = ts;
         } else {
           durOff = ver === 0 ? off + 28 : off + 32;
         }
@@ -784,7 +788,7 @@ function mp4PatchDurations(input, seconds) {
       } else if (typ === 'mehd') {
         // mehd 在 mvex 里，timescale 与 mvhd 相同；不补的话播放器仍当总长未知
         const ver = out[off + 8];
-        const dur = Math.round(seconds * 90000);
+        const dur = Math.round(seconds * movieTimescale);
         try {
           if (ver === 0) view.setUint32(off + 12, dur >>> 0, false);
           else view.setBigUint64(off + 12, BigInt(dur), false);

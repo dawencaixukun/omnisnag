@@ -953,24 +953,6 @@ body {
   box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.18);
 }
 
-/* 深色细滚动条（替代原生箭头滚动条） */
-.form-textarea {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
-}
-.form-textarea::-webkit-scrollbar {
-  width: 8px;
-}
-.form-textarea::-webkit-scrollbar-track {
-  background: transparent;
-}
-.form-textarea::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 4px;
-}
-.form-textarea::-webkit-scrollbar-thumb:hover {
-  background: var(--text-muted);
-}
 
 /* 嗅探黑名单（设置面板） */
 .bl-add-row {
@@ -1002,18 +984,6 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-primary);
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
-}
-.bl-list::-webkit-scrollbar {
-  width: 8px;
-}
-.bl-list::-webkit-scrollbar-track {
-  background: transparent;
-}
-.bl-list::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 4px;
 }
 
 /* 大列表辅助：搜索框匹配计数 / 展开全部按钮 / 无匹配提示 */
@@ -1500,8 +1470,6 @@ body.embedded .app-header {
   white-space: pre-wrap;     /* 长名称换行显示，不再横向滑动 */
   word-break: break-all;
   font-family: inherit;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
 }
 .ui-prompt-error {
   min-height: 14px;
@@ -1873,7 +1841,10 @@ body.embedded .app-header {
    ============================================================ */
 
 /* 嵌入模式：压缩头部，把高度还给列表 */
-body.embedded .app-header { padding: 8px 12px; }
+body.embedded .app-header { padding: 8px 12px; cursor: move; touch-action: none; user-select: none; }
+body.embedded .app-header button,
+body.embedded .app-header a { cursor: pointer; }
+body.embedded.header-dragging .app-header { cursor: grabbing; }
 body.embedded .app-logo { width: 22px; height: 22px; }
 body.embedded .app-title { font-size: 13px; }
 body.embedded .app-subtitle { font-size: 10px; max-width: 190px; line-height: 1.35; }
@@ -1922,4 +1893,37 @@ body.compact .toolbar { margin-bottom: 8px; padding-bottom: 6px; gap: 6px; }
   flex: 0 0 auto;
   min-height: 140px;
   overflow-y: visible;
+}
+
+/* ==================== 全局深色细滚动条 ====================
+   替换 Windows 原生白底箭头滚动条：透明轨道 + 圆角滑块，
+   与深色面板融为一体；悬停/拖动时提亮，保持各滚动容器一致。 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.45);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.8);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:active {
+  background: var(--accent);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
