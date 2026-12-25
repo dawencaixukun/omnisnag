@@ -1594,7 +1594,7 @@ body.embedded .app-header {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 10px 12px;
-  margin-bottom: 10px;
+  margin-top: 10px;
 }
 
 .vps-tasks-head {
@@ -1914,4 +1914,12 @@ body.compact .toolbar { margin-bottom: 8px; padding-bottom: 6px; gap: 6px; }
 @media (max-height: 760px) {
   .app-header { padding: 7px 11px; }
   .nav-tab { padding: 6px 4px; }
+}
+
+/* 媒体列表不参与 flex 压缩：任务看板再高，嗅探到的媒体卡片也保持自身高度，
+   超出部分交给外层 .main-content 整页滚动，避免列表被挤成只剩操作栏的一条缝 */
+#mediaList.cards-list {
+  flex: 0 0 auto;
+  min-height: 140px;
+  overflow-y: visible;
 }

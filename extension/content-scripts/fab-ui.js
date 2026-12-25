@@ -44,6 +44,9 @@
   let width = DEFAULT_W;
   let pos = null;
   let saveTimer = null;
+  let lastPlacementSide = null;   // 上次自动择优的展开方向（右/左/下/上）
+  let dragLockSide = null;        // 拖动圆钮期间锁定方向，面板不跳边
+  let dragRaf = 0;                // 拖动时面板跟随的 rAF 句柄
 
   const mountRoot = () => document.body || document.documentElement;
 
@@ -95,7 +98,7 @@
   // 以圆钮为锚点：优先右侧 → 左侧 → 下方 → 上方，哪边放得下整块就放哪边；
   // 都放不下时选空间最大的一边，再把面板夹进视口，保证整块可见。
   // 无论怎么夹，都紧贴圆钮（间隔 GAP），不会飘到屏幕另一头。
-  function placePopup() {
+  function placePopup(preferSide) {
     if (!popupWrap) return null;
     const m = panelMetrics();
     const f = fabRect();
@@ -108,11 +111,14 @@
       top: (f.top - GAP) - MARGIN
     };
     let side;
-    if (space.right >= m.w) side = 'right';
+    // 拖动圆钮时锁定当前方向：面板只随圆钮平移，不会在右侧/左侧之间来回跳
+    if (preferSide && Object.prototype.hasOwnProperty.call(space, preferSide)) side = preferSide;
+    else if (space.right >= m.w) side = 'right';
     else if (space.left >= m.w) side = 'left';
     else if (space.bottom >= m.h) side = 'bottom';
     else if (space.top >= m.h) side = 'top';
     else side = Object.keys(space).sort((a, b) => space[b] - space[a])[0];
+    lastPlacementSide = side;
 
     let left = side === 'right' ? f.right + GAP
       : side === 'left' ? f.left - GAP - m.w
@@ -226,6 +232,13 @@
       startLeft = p.left; startTop = p.top;
       startX = e.clientX; startY = e.clientY;
       btn.classList.add('dragging');
+      // 面板已展开时：锁定当前展开方向，并关闭过渡，准备逐帧跟随
+      if (isOpen && popupWrap) {
+        dragLockSide = lastPlacementSide || placePopup();
+        popupWrap.classList.add('dragging');
+      } else {
+        dragLockSide = null;
+      }
       try { btn.setPointerCapture(e.pointerId); } catch (err) {}
       e.preventDefault();
     });
@@ -239,22 +252,42 @@
       pos = clampPos({ left: startLeft + dx, top: startTop + dy });
       btn.style.left = pos.left + 'px';
       btn.style.top = pos.top + 'px';
+      // 面板同步跟随：合到下一帧统一改位置，避免 pointermove 高频触发多次布局
+      if (isOpen && popupWrap && !dragRaf) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = 0;
+          if (isOpen && popupWrap) placePopup(dragLockSide);
+        });
+      }
     });
 
+    const cleanupDragVisual = (reposition) => {
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+      if (popupWrap) popupWrap.classList.remove('dragging');
+      dragLockSide = null;
+      // 松手后按新位置重新择优方向；CSS 的 left/top 过渡让换边平滑滑过去
+      if (reposition && isOpen && popupWrap) placePopup();
+    };
     const finish = (e) => {
       if (!dragging) return;
       dragging = false;
       btn.classList.remove('dragging');
       try { btn.releasePointerCapture(e.pointerId); } catch (err) {}
       if (moved) {
+        cleanupDragVisual(true);
         scheduleSave();
-        if (isOpen) placePopup();   // 面板跟随圆钮新位置，始终保持贴身
       } else {
+        cleanupDragVisual(false);
         toggle();
       }
     };
     btn.addEventListener('pointerup', finish);
-    btn.addEventListener('pointercancel', () => { dragging = false; btn.classList.remove('dragging'); });
+    btn.addEventListener('pointercancel', () => {
+      if (!dragging) return;
+      dragging = false;
+      btn.classList.remove('dragging');
+      cleanupDragVisual(true);
+    });
   }
 
   // ---- 浮窗面板（iframe 承载扩展面板页） ----
@@ -277,12 +310,15 @@
         opacity: 0;
         transform-origin: left top;   /* JS 按圆钮相对方向改写 */
         transition: transform 0.18s ease-out, opacity 0.16s ease-out,
-                    width 0.12s ease-out, height 0.12s ease-out;
+                    width 0.12s ease-out, height 0.12s ease-out,
+                    left 0.18s ease-out, top 0.18s ease-out;
         pointer-events: none;
         display: flex;
         overflow: hidden;
       }
       .wrap.open { transform: none; opacity: 1; pointer-events: auto; }
+      /* 跟随圆钮拖动中：禁用过渡，逐帧同步不拖尾 */
+      .wrap.dragging { transition: none; }
       /* 贴边收起：朝离视口更近的一侧缩，只露 8px，hover 自动展开 */
       .wrap.peek {
         transform: translateX(var(--peek-x, calc(100% - 8px)));

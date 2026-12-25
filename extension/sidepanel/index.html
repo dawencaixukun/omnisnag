@@ -13,7 +13,6 @@
       <img src="../icons/icon48.png" alt="Logo" class="app-logo">
       <div class="logo-text">
         <h1 class="app-title">OmniSnag</h1>
-        <p class="app-subtitle" id="activeTabDomain">正在检测当前网页...</p>
       </div>
     </div>
     <div class="header-actions">
@@ -124,6 +123,14 @@
         </div>
       </div>
 
+      <!-- Media Items List -->
+      <div id="mediaList" class="cards-list">
+        <div class="empty-state" id="mediaEmptyState">
+          <div class="empty-icon">📡</div>
+          <p class="empty-title">暂未捕获到音视频流</p>
+          <p class="empty-desc">播放视频或刷新页面即可自动捕获</p>
+        </div>
+      </div>
       <!-- VPS 下载任务看板：仅当启用 VPS 时显示，且只在有活跃任务时轮询 -->
       <div id="vpsTasksCard" class="vps-tasks-card" style="display: none;">
         <div class="vps-tasks-head">
@@ -137,14 +144,6 @@
         <div id="vpsTasksList" class="vps-tasks-list"></div>
       </div>
 
-      <!-- Media Items List -->
-      <div id="mediaList" class="cards-list">
-        <div class="empty-state" id="mediaEmptyState">
-          <div class="empty-icon">📡</div>
-          <p class="empty-title">暂未捕获到音视频流</p>
-          <p class="empty-desc">播放视频或刷新页面即可自动捕获</p>
-        </div>
-      </div>
     </section>
 
     <!-- PANEL 1.5: PERSISTENT HISTORY -->

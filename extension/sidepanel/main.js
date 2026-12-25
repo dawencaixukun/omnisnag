@@ -51,6 +51,7 @@ const state = {
       token: '',
       timeout: 20000,
       autoPush: false,
+      autoPoll: true,
       remoteDir: '',
       pollMs: 2000
     }
@@ -415,13 +416,6 @@ async function refreshActiveTab() {
         } catch (e) {}
       }
 
-      const domainEl = document.getElementById('activeTabDomain');
-      try {
-        const u = new URL(tab.url);
-        domainEl.textContent = `${u.hostname} - ${tab.title || '无标题'}`;
-      } catch (e) {
-        domainEl.textContent = tab.url || '当前标签页';
-      }
 
       await loadMediaForActiveTab();
       // 域名变了就重取该域名的历史（历史按域名隔离，切站点必须换一份）
@@ -514,6 +508,7 @@ async function loadSettings() {
       // vps 需深合并：只存了部分字段时不能丢掉其余默认值
       const storedVps = stored.vps || {};
       const mergedVps = Object.assign({}, state.settings.vps, storedVps);
+      if (typeof mergedVps.autoPoll !== 'boolean') mergedVps.autoPoll = true;
       Object.assign(state.settings, stored);
       state.settings.vps = mergedVps;
     }
@@ -566,7 +561,7 @@ function applyVpsSettingsToUi() {
   set('vpsAutoPush', v.autoPush);
   set('vpsRemoteDir', v.remoteDir);
   const pollEl = document.getElementById('vpsAutoPoll');
-  if (pollEl) pollEl.checked = !!v.autoPoll;
+  if (pollEl) pollEl.checked = v.autoPoll !== false;
 }
 
 // 公网 http 会明文传输 Token，保存前先拦截；本地/内网地址保持可用
@@ -983,6 +978,12 @@ function initSettingsEvents() {
   if (pollBtn) {
     pollBtn.addEventListener('click', () => {
       const on = pollBtn.getAttribute('data-on') === '1';
+      // 手动开关等同于修改「打开面板时轮询下载任务」偏好，并落盘，
+      // 否则下次 fetchVpsTasks 里的 syncVpsPolling 会按旧值把轮询立刻关回去。
+      state.settings.vps.autoPoll = !on;
+      chrome.storage.local.set({ snifferSettings: state.settings }).catch(() => {});
+      const pollEl = document.getElementById('vpsAutoPoll');
+      if (pollEl) pollEl.checked = !on;
       setVpsPolling(!on);
     });
   }
@@ -1540,12 +1541,20 @@ function buildGroupCard(group) {
         ${foldedBoxHtml}
       </div>`;
 
+  // 顶部大小：m3u8 清单本身通常没有 Content-Length（会显示「未知大小」），
+  // 已关联切片时用切片总大小代表视频体积；无切片时保留原值。
+  const ownSizeText = item.formattedSize || '';
+  const cardSizeText = totalTsBytes > 0 ? fmtBytesTotal(totalTsBytes) : ownSizeText;
+  const cardSizeTitle = totalTsBytes > 0
+    ? `已关联 ${tsList.length} 个切片合计`
+    : '';
+
   card.innerHTML = `
       <div class="card-header">
         <span class="format-badge badge-${badgeType}">${badgeType}</span>
         <span class="card-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
         ${flagHtml}
-        <span class="card-size">${item.formattedSize || ''}</span>
+        <span class="card-size" title="${cardSizeTitle}">${escapeHtml(cardSizeText)}</span>
       </div>
       ${detailHtml}
       ${actionsHtml}

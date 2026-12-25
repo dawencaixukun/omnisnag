@@ -1104,6 +1104,35 @@ async function hasOffscreenDocument(path) {
   return false;
 }
 
+// SPA 站内无感切换视频时：新 m3u8 的请求往往先于新页面标题就绪，
+// 捕获瞬间 chrome.tabs.get 拿到的还是上一个视频的标题，导致「m3u8 变了标题没变」。
+// 等 tabs.onUpdated 抛出 title 后再按当前页面 URL 回填标题（嗅探列表 + 历史记录）。
+function syncPageTitleForTab(tabId, title, pageUrl) {
+  if (!title) return;
+  let changed = false;
+  const map = tabMediaStore.get(tabId);
+  if (map && map.size) {
+    for (const it of map.values()) {
+      if (!it) continue;
+      const samePage = !it.pageUrl || !pageUrl || it.pageUrl === pageUrl;
+      if (samePage && it.pageTitle !== title) { it.pageTitle = title; changed = true; }
+    }
+  }
+  let hChanged = false;
+  for (const domain of Object.keys(historyStore)) {
+    const bucket = historyStore[domain];
+    if (!Array.isArray(bucket)) continue;
+    for (const rec of bucket) {
+      if (rec && rec.pageUrl && pageUrl && rec.pageUrl === pageUrl && rec.pageTitle !== title) {
+        rec.pageTitle = title;
+        hChanged = true;
+      }
+    }
+  }
+  if (changed) { persistSniffListDebounced(); scheduleBroadcast(tabId); }
+  if (hChanged) { historyMutatedSinceLoad = true; persistHistory(); }
+}
+
 // Handle tab removal
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMediaStore.delete(tabId);
@@ -1117,6 +1146,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // 旧实现会把刚嗅到的列表连同来源页一起清掉 —— 用户表现为「点了一下选集，列表空了」。
 // 因此：只有「页面来源变了（host/路径都不同）」才清；同页面的 URL 微调不动列表。
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  // 标题后到：等页面标题更新后回填该页面下条目的标题（修 SPA 无感切换的旧标题问题）
+  if (changeInfo.title) {
+    chrome.tabs.get(tabId, (tab) => {
+      if (chrome.runtime.lastError || !tab || !tab.url) return;
+      syncPageTitleForTab(tabId, changeInfo.title, tab.url);
+    });
+  }
   if (changeInfo.status !== 'loading' || !changeInfo.url) return;
   if (!tabMediaStore.has(tabId) || tabMediaStore.get(tabId).size === 0) return;
 
@@ -1402,13 +1438,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const present = tabMediaStore.has(tabId) ? Array.from(tabMediaStore.get(tabId).values()) : [];
     if (present.length > 0 || tabId == null || tabId < 0) {
       // 注意：items 必须是原始（未归一化）对象，下载流程依赖 dedupeKey 等字段
-      sendResponse({ success: true, items: present });
+      if (tabId != null && tabId >= 0) {
+        chrome.tabs.get(tabId, (tab) => {
+          if (!chrome.runtime.lastError && tab && tab.url && tab.title) {
+            syncPageTitleForTab(tabId, tab.title, tab.url);
+          }
+          sendResponse({ success: true, items: present });
+        });
+      } else {
+        sendResponse({ success: true, items: present });
+      }
       return true;
     }
     // 内存为空 → 尝试按页面 URL 从持久化快照恢复（SW 被回收 / 浏览器重启后的第一次查询）
     hydrateSniffListForTab(tabId, () => {
       const items = tabMediaStore.has(tabId) ? Array.from(tabMediaStore.get(tabId).values()) : [];
-      sendResponse({ success: true, items, hydrated: items.length > 0 });
+      // 快照里的标题可能仍是 SPA 切换瞬间的旧标题，按当前标签页标题校准
+      chrome.tabs.get(tabId, (tab) => {
+        if (!chrome.runtime.lastError && tab && tab.url && tab.title) {
+          syncPageTitleForTab(tabId, tab.title, tab.url);
+        }
+        sendResponse({ success: true, items, hydrated: items.length > 0 });
+      });
     });
     return true;
   }
