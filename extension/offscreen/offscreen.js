@@ -455,14 +455,17 @@ async function startM3u8Download(mediaItem, options = {}) {
     });
 
     const mp4Blob = useFmp4
-      ? concatFmp4Segments(downloadedBuffers)
+      ? await finalizeFmp4Segments(
+          downloadedBuffers,
+          failedCount === 0 ? (segments.reduce((sum, seg) => sum + (seg.duration || 0), 0) || undefined) : undefined
+        )
       : await (async () => {
           const { blob: rawBlob, duration } = await transmuxToMp4(
             downloadedBuffers,
             failedCount === 0 ? (segments.reduce((sum, seg) => sum + (seg.duration || 0), 0) || undefined) : undefined
           );
           // 修补 mvhd/mdhd/tkhd 时长：mux.js 写的是 0xFFFFFFFF(未知)，播放器进度条会失控
-          return new Blob([mp4PatchDurations(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
+          return new Blob([mp4Finalize(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
         })();
     downloadedBuffers.length = 0; // release TS buffers promptly (large videos can hold GBs)
 
@@ -623,14 +626,17 @@ async function startMergeTsDownload(tsItems, options = {}, taskIdOverride) {
       percent: 95
     });
     const mp4Blob = useFmp4
-      ? concatFmp4Segments(downloadedBuffers)
+      ? await finalizeFmp4Segments(
+          downloadedBuffers,
+          failedCount === 0 ? (segments.reduce((sum, seg) => sum + (seg.duration || 0), 0) || undefined) : undefined
+        )
       : await (async () => {
           const { blob: rawBlob, duration } = await transmuxToMp4(
             downloadedBuffers,
             failedCount === 0 ? (tsItems.reduce((sum, item) => sum + (item.duration || 0), 0) || undefined) : undefined
           );
           // 与单文件下载一致：补上 mvhd/mdhd/tkhd 的真实时长
-          return new Blob([mp4PatchDurations(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
+          return new Blob([mp4Finalize(await rawBlob.arrayBuffer(), duration)], { type: 'video/mp4' });
         })();
     downloadedBuffers.length = 0; // release TS buffers promptly (large videos can hold GBs)
     const safeTitle = (tsItems[0]?.pageTitle || 'merged_video')
@@ -775,7 +781,15 @@ function mp4PatchDurations(input, seconds) {
             else view.setBigUint64(durOff, BigInt(dur), false);
           } catch (e) {}
         }
-      } else if (typ === 'moov' || typ === 'trak' || typ === 'mdia') {
+      } else if (typ === 'mehd') {
+        // mehd 在 mvex 里，timescale 与 mvhd 相同；不补的话播放器仍当总长未知
+        const ver = out[off + 8];
+        const dur = Math.round(seconds * 90000);
+        try {
+          if (ver === 0) view.setUint32(off + 12, dur >>> 0, false);
+          else view.setBigUint64(off + 12, BigInt(dur), false);
+        } catch (e) {}
+      } else if (typ === 'moov' || typ === 'trak' || typ === 'mdia' || typ === 'mvex') {
         walk(off + 8, off + size);
       }
       off += size;
@@ -783,6 +797,198 @@ function mp4PatchDurations(input, seconds) {
   }
   walk(0, out.length);
   return out;
+}
+
+// 给碎片化 MP4 补 sidx 索引盒。
+//
+// mux.js / fMP4 拼接的产物是 ftyp+moov(空 stbl)+一串 moof/mdat，没有 sidx、
+// 没有样本表。ffprobe 这类工具会全文件扫 moof 算时长，但 ExoPlayer(nps) 打开
+// 本地文件时只看 moov/sidx：没有 sidx 就不知道总时长和 seek 映射，只能边播
+// 边估，表现为进度条总长滑动时才变、无法预知。这里按每个 moof 生成一条
+// sidx reference（字节范围 + 时长），插到 moov 之后，播放器开局就拿到完整
+// 时长与精确 seek 表。
+function mp4BuildSidx(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const typeAt = (off) => String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+  const boxSize = (off) => {
+    const s = view.getUint32(off, false);
+    return s === 1 ? Number(view.getBigUint64(off + 8, false)) : s;
+  };
+  const children = (off, end) => {
+    const out = [];
+    let p = off;
+    while (p + 8 <= end) {
+      const size = boxSize(p);
+      if (size < 8 || p + size > end + 8) break;
+      out.push({ off: p, size, typ: typeAt(p) });
+      p += size;
+    }
+    return out;
+  };
+
+  const top = children(0, bytes.length);
+  const moov = top.find(b => b.typ === 'moov');
+  const moofs = top.filter(b => b.typ === 'moof');
+  if (!moov || !moofs.length) return null;
+  if (top.some(b => b.typ === 'sidx')) return null; // 已有索引，不重复加
+
+  // 找视频轨：trackId + mdhd timescale；trex 默认样本时长兜底
+  let trackId = 1, timescale = 90000;
+  const trexDefaults = {};
+  const trackTimescales = {};
+  for (const b of children(moov.off + 8, moov.off + moov.size)) {
+    if (b.typ === 'mvex') {
+      for (const x of children(b.off + 8, b.off + b.size)) {
+        if (x.typ === 'trex') {
+          trexDefaults[view.getUint32(x.off + 12, false)] = view.getUint32(x.off + 20, false);
+        }
+      }
+    }
+    if (b.typ !== 'trak') continue;
+    let id = null, ts = null, isVideo = false;
+    for (const c of children(b.off + 8, b.off + b.size)) {
+      if (c.typ === 'tkhd') {
+        id = view.getUint32(c.off + (bytes[c.off + 8] === 0 ? 20 : 28), false);
+      }
+      if (c.typ === 'mdia') {
+        for (const d of children(c.off + 8, c.off + c.size)) {
+          if (d.typ === 'mdhd') {
+            ts = view.getUint32(d.off + (bytes[d.off + 8] === 0 ? 20 : 28), false);
+          }
+          if (d.typ === 'hdlr') {
+            isVideo = String.fromCharCode(bytes[d.off + 16], bytes[d.off + 17], bytes[d.off + 18], bytes[d.off + 19]) === 'vide';
+          }
+        }
+      }
+    }
+    if (id != null && ts) trackTimescales[id] = ts;
+    if (isVideo && id != null) { trackId = id; if (ts) timescale = ts; }
+  }
+
+  // 每个 moof 一条 reference：时长取该 moof 内视频轨 trun 样本时长之和，
+  // 纯音频 moof 用其时长按 timescale 比例换算。
+  const refs = [];
+  let earliest = null;
+  for (let i = 0; i < moofs.length; i++) {
+    const moof = moofs[i];
+    const refSize = (i + 1 < moofs.length ? moofs[i + 1].off : bytes.length) - moof.off;
+    let videoDur = 0, otherDur = 0, startTime = null;
+    for (const traf of children(moof.off + 8, moof.off + moof.size)) {
+      if (traf.typ !== 'traf') continue;
+      let tid = null, tfdt = null, defaultDur = 0, dur = 0;
+      for (const c of children(traf.off + 8, traf.off + traf.size)) {
+        const flags = (bytes[c.off + 9] << 16) | (bytes[c.off + 10] << 8) | bytes[c.off + 11];
+        if (c.typ === 'tfhd') {
+          tid = view.getUint32(c.off + 12, false);
+          let p = c.off + 16;
+          if (flags & 0x000001) p += 8;            // base-data-offset
+          if (flags & 0x000002) p += 4;            // sample-description-index
+          if (flags & 0x000008) { defaultDur = view.getUint32(p, false); p += 4; }
+        } else if (c.typ === 'tfdt') {
+          tfdt = bytes[c.off + 8] === 1
+            ? Number(view.getBigUint64(c.off + 12, false))
+            : view.getUint32(c.off + 12, false);
+        } else if (c.typ === 'trun') {
+          const count = view.getUint32(c.off + 12, false);
+          let p = c.off + 16;
+          if (flags & 0x000001) p += 4;            // data-offset
+          if (flags & 0x000004) p += 4;            // first-sample-flags
+          const hasDur = !!(flags & 0x000100);
+          const hasSize = !!(flags & 0x000200);
+          const hasFlags = !!(flags & 0x000400);
+          const hasCto = !!(flags & 0x000800);
+          const stride = (hasDur ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
+          for (let s = 0; s < count; s++) {
+            dur += hasDur ? view.getUint32(p + s * stride, false) : (defaultDur || trexDefaults[tid] || 0);
+          }
+        }
+      }
+      if (tid === trackId) {
+        videoDur += dur;
+        if (tfdt != null) startTime = tfdt;
+        if (earliest == null && tfdt != null) earliest = tfdt;
+      } else if (dur > 0) {
+        if (tfdt != null && startTime == null) {
+          startTime = tfdt * timescale / (trackTimescales[tid] || timescale);
+        }
+        // 音频轨 timescale 与视频不同（如 44100 vs 90000），先换算再累加，
+        // 否则 sidx 总时长会把音频时长按视频时钟放大。
+        otherDur += dur * timescale / (trackTimescales[tid] || timescale);
+      }
+    }
+    const subDur = videoDur > 0 ? videoDur : Math.round(otherDur);
+    refs.push({
+      size: refSize,
+      dur: Math.max(1, subDur),
+      start: startTime == null ? null : startTime,
+      hasVideo: videoDur > 0,
+    });
+  }
+  if (!refs.length || refs.some(r => r.size <= 0)) return null;
+
+  // mux.js 把音/视频拆成独立 moof 交错排列，两者是并行时间线而非先后片段；
+  // sidx 的 reference 是顺序推进的，必须把同一时间窗的音+视频 moof 合并成
+  // 一条 reference，否则总时长翻倍。按起始时间是否落在当前组时间窗内合并。
+  const grouped = [];
+  for (const r of refs) {
+    const cur = grouped[grouped.length - 1];
+    const rStart = r.start == null ? (cur ? cur.start + cur.dur : 0) : r.start;
+    if (cur && (!cur.hasVideo || rStart < cur.start + cur.dur - timescale * 0.1)) {
+      cur.size += r.size;
+      cur.dur = Math.max(cur.dur, rStart - cur.start + r.dur);
+      cur.hasVideo = cur.hasVideo || r.hasVideo;
+    } else {
+      grouped.push({ size: r.size, dur: r.dur, start: rStart, hasVideo: r.hasVideo });
+    }
+  }
+  refs.length = 0;
+  refs.push(...grouped);
+
+  const ept = earliest || 0;
+  const version = ept > 0xFFFFFFFF ? 1 : 0;
+  const headerSize = version === 1 ? 40 : 32; // 含 size/type 与 reserved/count
+  const sidxSize = headerSize + refs.length * 12;
+  const sidx = new Uint8Array(sidxSize);
+  const sv = new DataView(sidx.buffer);
+  sv.setUint32(0, sidxSize, false);
+  sidx.set([0x73, 0x69, 0x64, 0x78], 4); // 'sidx'
+  sidx[8] = version;
+  sv.setUint32(12, trackId, false);
+  sv.setUint32(16, timescale, false);
+  if (version === 1) {
+    sv.setBigUint64(20, BigInt(ept), false);
+    sv.setBigUint64(28, 0n, false); // first_offset: sidx 紧贴第一个 moof
+  } else {
+    sv.setUint32(20, ept >>> 0, false);
+    sv.setUint32(24, 0, false);
+  }
+  let p = headerSize - 4;
+  sv.setUint16(p, 0, false);                 // reserved
+  sv.setUint16(p + 2, refs.length, false);   // reference_count
+  p += 4;
+  for (const r of refs) {
+    sv.setUint32(p, r.size >>> 0, false);            // reference_type=0 + referenced_size
+    sv.setUint32(p + 4, r.dur >>> 0, false);         // subsegment_duration
+    sv.setUint32(p + 8, 0x90000000, false);          // starts_with_SAP=1, SAP_type=1, delta=0
+    p += 12;
+  }
+  const insertAt = moov.off + moov.size;
+  const out = new Uint8Array(bytes.length + sidxSize);
+  out.set(bytes.subarray(0, insertAt), 0);
+  out.set(sidx, insertAt);
+  out.set(bytes.subarray(insertAt), insertAt + sidxSize);
+  return out;
+}
+
+// 成品收尾：补时长（mvhd/mdhd/tkhd/mehd）+ 补 sidx 索引。
+function mp4Finalize(input, seconds) {
+  const patched = mp4PatchDurations(input, seconds);
+  const bytes = patched instanceof Uint8Array ? patched : new Uint8Array(patched);
+  try {
+    return mp4BuildSidx(bytes) || bytes;
+  } catch (e) {
+    return bytes; // 索引失败不毁文件，退回无 sidx 版本
+  }
 }
 
 async function transmuxToMp4(tsBuffers, knownDuration) {
@@ -859,6 +1065,17 @@ function concatFmp4Segments(buffers) {
   if (!parts.length) throw new Error('没有可拼接的分片数据');
   // parts 都是 Blob 时直接组合，不把全部字节复制进一块新的 ArrayBuffer
   return new Blob(parts, { type: 'video/mp4' });
+}
+
+// fMP4 拼接成品同样要补时长与 sidx：初始化段 moov 的时长通常是 0，
+// 不补的话 ExoPlayer 拿不到总时长，进度条边播边变。
+async function finalizeFmp4Segments(buffers, seconds) {
+  const blob = concatFmp4Segments(buffers);
+  try {
+    return new Blob([mp4Finalize(await blob.arrayBuffer(), seconds)], { type: 'video/mp4' });
+  } catch (e) {
+    return blob;
+  }
 }
 
 // Message Listener from Background

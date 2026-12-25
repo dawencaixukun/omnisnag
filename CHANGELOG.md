@@ -2,6 +2,17 @@
 
 All notable changes to OmniSnag are documented here.
 
+## [1.8.3] — m3u8 下载进度条修复
+
+- **Fragmented MP4 now carries a `sidx` index**: transmuxed/merged downloads
+  were `ftyp+moov(empty stbl)+moof/mdat…` with no segment index, so players
+  that only read the header (ExoPlayer / Next Player) could not know the total
+  duration or seek map up front — the progress bar total kept changing while
+  scrubbing. Downloads now get a generated `sidx` (audio+video moofs merged
+  per time window) plus patched `mehd` duration; the fMP4/CMAF concat path
+  gets the same duration + index treatment instead of shipping a zero-duration
+  moov.
+
 ## [1.8.2] — 推送命名与浮窗定位
 
 ### 界面
