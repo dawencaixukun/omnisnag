@@ -977,24 +977,18 @@ function mp4BuildSidx(bytes) {
   out.set(bytes.subarray(0, insertAt), 0);
   out.set(sidx, insertAt);
   out.set(bytes.subarray(insertAt), insertAt + sidxSize);
-  // sidx 总时长（秒）：成品里所有时长字段必须与它一致，见 mp4Finalize。
-  const totalSeconds = refs.reduce((sum, r) => sum + r.dur, 0) / timescale;
-  return { bytes: out, totalSeconds };
+  return out;
 }
 
-// 成品收尾：补 sidx 索引 + 补时长（mvhd/mdhd/tkhd/mehd）。
-// 时长必须以 sidx 实测总长为准，不能用 EXTINF 总和：两者常差几秒，
-// ExoPlayer 开局先读 mvhd/mehd、解析到 sidx 后又换成 sidx 总长，
-// 表现为拖进度条时总时长飘动。EXTINF 只在 sidx 生成失败时兜底。
+// 成品收尾：补时长（mvhd/mdhd/tkhd/mehd）+ 补 sidx 索引。
 function mp4Finalize(input, seconds) {
-  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const patched = mp4PatchDurations(input, seconds);
+  const bytes = patched instanceof Uint8Array ? patched : new Uint8Array(patched);
   try {
-    const built = mp4BuildSidx(bytes);
-    if (built) return mp4PatchDurations(built.bytes, built.totalSeconds);
+    return mp4BuildSidx(bytes) || bytes;
   } catch (e) {
-    // 索引失败不毁文件，退回无 sidx 版本
+    return bytes; // 索引失败不毁文件，退回无 sidx 版本
   }
-  return mp4PatchDurations(bytes, seconds);
 }
 
 async function transmuxToMp4(tsBuffers, knownDuration) {

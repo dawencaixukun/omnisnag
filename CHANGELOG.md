@@ -2,14 +2,6 @@
 
 All notable changes to OmniSnag are documented here.
 
-## [1.8.4] — 总时长不再飘动
-
-- **Duration fields now match the `sidx` total**: `mvhd`/`mdhd`/`tkhd`/`mehd`
-  were patched with the EXTINF sum while `sidx` carried the measured sample
-  total; the two often differ by seconds, so ExoPlayer first showed one total
-  then switched to the other while scrubbing. All duration fields now use the
-  measured `sidx` total, EXTINF only as fallback when index generation fails.
-
 ## [1.8.3] — m3u8 下载进度条修复
 
 - **Fragmented MP4 now carries a `sidx` index**: transmuxed/merged downloads
