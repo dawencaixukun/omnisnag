@@ -759,9 +759,6 @@ function mp4PatchDurations(input, seconds) {
   const out = bytes;
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   const typeAt = (off) => String.fromCharCode(out[off + 4], out[off + 5], out[off + 6], out[off + 7]);
-  // mehd 的 fragment_duration 用 movie timescale（与 mvhd 一致）；
-  // 不能写死 90000，fMP4 初始化段的 mvhd timescale 可能不同。
-  let movieTimescale = 90000;
 
   function walk(off, end) {
     while (off < end - 8) {
@@ -774,7 +771,6 @@ function mp4PatchDurations(input, seconds) {
         if (typ === 'mvhd' || typ === 'mdhd') {
           if (ver === 0) { ts = view.getUint32(off + 20, false); durOff = off + 24; }
           else { ts = view.getUint32(off + 28, false); durOff = off + 32; }
-          if (typ === 'mvhd' && ts) movieTimescale = ts;
         } else {
           durOff = ver === 0 ? off + 28 : off + 32;
         }
@@ -788,7 +784,7 @@ function mp4PatchDurations(input, seconds) {
       } else if (typ === 'mehd') {
         // mehd 在 mvex 里，timescale 与 mvhd 相同；不补的话播放器仍当总长未知
         const ver = out[off + 8];
-        const dur = Math.round(seconds * movieTimescale);
+        const dur = Math.round(seconds * 90000);
         try {
           if (ver === 0) view.setUint32(off + 12, dur >>> 0, false);
           else view.setBigUint64(off + 12, BigInt(dur), false);
@@ -981,18 +977,24 @@ function mp4BuildSidx(bytes) {
   out.set(bytes.subarray(0, insertAt), 0);
   out.set(sidx, insertAt);
   out.set(bytes.subarray(insertAt), insertAt + sidxSize);
-  return out;
+  // sidx 总时长（秒）：成品里所有时长字段必须与它一致，见 mp4Finalize。
+  const totalSeconds = refs.reduce((sum, r) => sum + r.dur, 0) / timescale;
+  return { bytes: out, totalSeconds };
 }
 
-// 成品收尾：补时长（mvhd/mdhd/tkhd/mehd）+ 补 sidx 索引。
+// 成品收尾：补 sidx 索引 + 补时长（mvhd/mdhd/tkhd/mehd）。
+// 时长必须以 sidx 实测总长为准，不能用 EXTINF 总和：两者常差几秒，
+// ExoPlayer 开局先读 mvhd/mehd、解析到 sidx 后又换成 sidx 总长，
+// 表现为拖进度条时总时长飘动。EXTINF 只在 sidx 生成失败时兜底。
 function mp4Finalize(input, seconds) {
-  const patched = mp4PatchDurations(input, seconds);
-  const bytes = patched instanceof Uint8Array ? patched : new Uint8Array(patched);
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   try {
-    return mp4BuildSidx(bytes) || bytes;
+    const built = mp4BuildSidx(bytes);
+    if (built) return mp4PatchDurations(built.bytes, built.totalSeconds);
   } catch (e) {
-    return bytes; // 索引失败不毁文件，退回无 sidx 版本
+    // 索引失败不毁文件，退回无 sidx 版本
   }
+  return mp4PatchDurations(bytes, seconds);
 }
 
 async function transmuxToMp4(tsBuffers, knownDuration) {
